@@ -289,6 +289,23 @@ pub fn dispatch_command(mut args: Vec<String>) -> Result<String, String> {
 
         "hdr" => {
             let target_sub = args.first().map(|s| s.as_str()).unwrap_or("both");
+
+            if target_sub == "exit-preset" || target_sub == "return-preset" {
+                let mut settings = crate::gui::GuiSettings::load();
+                if let Some(p) = args.get(1) {
+                    let norm = p.to_ascii_lowercase();
+                    if !matches!(norm.as_str(), "standard" | "eco" | "graphics" | "action" | "racing" | "sports" | "user") {
+                        return Err("Usage: amctl hdr exit-preset <standard|eco|graphics|action|racing|sports|user>".into());
+                    }
+                    settings.hdr_exit_preset = norm.clone();
+                    let path = crate::gui::GuiSettings::config_path();
+                    if let Ok(json) = serde_json::to_string_pretty(&settings) {
+                        let _ = std::fs::write(path, json);
+                    }
+                    return Ok(format!("HDR exit preset set to '{norm}'."));
+                }
+                return Ok(format!("Current HDR exit preset: '{}'", settings.hdr_exit_preset));
+            }
             
             let (mode, action) = match target_sub {
                 "os" => ("os", args.get(1).map(|s| s.as_str()).unwrap_or("toggle")),
@@ -301,6 +318,7 @@ pub fn dispatch_command(mut args: Vec<String>) -> Result<String, String> {
                 let enable = match action {
                     "on" | "enable" | "1" => true,
                     "off" | "disable" | "0" => false,
+                    "toggle" => !crate::hdr::get_os_hdr(),
                     _ => true,
                 };
                 crate::hdr::set_os_hdr(enable);
@@ -320,14 +338,27 @@ pub fn dispatch_command(mut args: Vec<String>) -> Result<String, String> {
                     "on" | "enable" | "1" => true,
                     "off" | "disable" | "0" => false,
                     "toggle" => {
-                        let is_hdr = mon.get_vcp(0xE2).map(|(v, _)| v == 11).unwrap_or(false);
-                        !is_hdr
+                        let mon_hdr = mon.get_vcp(0xE2).map(|(v, _)| v == 11).unwrap_or(false);
+                        let os_hdr = if mode == "both" { crate::hdr::get_os_hdr() } else { false };
+                        !(mon_hdr || os_hdr)
                     }
                     _ => true,
                 };
 
-                let mode_val = if enable { 11 } else { 1 };
-                let mode_name = if enable { "HDR Game Mode" } else { "Standard Mode" };
+                let (mode_val, mode_name) = if enable {
+                    (11, "HDR Game Mode")
+                } else {
+                    let exit_preset = crate::gui::GuiSettings::load().hdr_exit_preset;
+                    match exit_preset.to_ascii_lowercase().as_str() {
+                        "user" => (0, "User Mode"),
+                        "eco" => (2, "ECO Mode"),
+                        "graphics" => (3, "Graphics Mode"),
+                        "action" => (5, "Action Mode"),
+                        "racing" => (6, "Racing Mode"),
+                        "sports" => (7, "Sports Mode"),
+                        _ => (1, "Standard Mode"),
+                    }
+                };
                 acer::display_mode(mon, mode_val)?;
                 if enable {
                     let _ = acer::brightness(mon, 100);

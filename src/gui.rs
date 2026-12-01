@@ -140,12 +140,36 @@ fn detect_monitor_refresh_rate() -> u32 {
     144
 }
 
+fn default_hdr_exit_preset() -> String {
+    "standard".to_string()
+}
+
+pub const SDR_EXIT_PRESETS: &[(&str, &str)] = &[
+    ("standard", "⚡ Standard"),
+    ("eco", "🌱 ECO"),
+    ("graphics", "🎨 Graphics"),
+    ("action", "⚔ Action"),
+    ("racing", "🏁 Racing"),
+    ("sports", "⚽ Sports"),
+    ("user", "👤 User"),
+];
+
+pub fn sdr_preset_label(cmd: &str) -> &'static str {
+    SDR_EXIT_PRESETS
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(cmd))
+        .map(|(_, label)| *label)
+        .unwrap_or("⚡ Standard")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuiSettings {
     pub theme: AccentTheme,
     pub unified_hdr_bridge: bool,
     #[serde(default)]
     pub low_gpu_mode: bool,
+    #[serde(default = "default_hdr_exit_preset")]
+    pub hdr_exit_preset: String,
     #[serde(default)]
     pub last_state: CachedMonitorState,
 }
@@ -156,6 +180,7 @@ impl Default for GuiSettings {
             theme: AccentTheme::CyberCyan,
             unified_hdr_bridge: true,
             low_gpu_mode: false,
+            hdr_exit_preset: default_hdr_exit_preset(),
             last_state: CachedMonitorState::default(),
         }
     }
@@ -438,6 +463,7 @@ pub struct AcerQuickSettingsApp {
     pub selected_preset: String,
     pub is_hdr_active: bool,
     pub unified_hdr_bridge: bool,
+    pub hdr_exit_preset: String,
     pub hotkeys_enabled: bool,
     pub hotkey_config: crate::hotkeys::HotkeyConfig,
     pub editing_hotkeys: bool,
@@ -529,8 +555,9 @@ impl AcerQuickSettingsApp {
 
         #[cfg(target_os = "linux")]
         {
-            // Activate window immediately and set UTILITY window type to prevent GNOME "is ready" notification
+            // Activate window immediately, enforce top-right position, and set UTILITY window type
             std::thread::spawn(|| {
+                let target_pos = get_tray_popup_pos(440.0, 690.0);
                 for _ in 0..25 {
                     std::thread::sleep(Duration::from_millis(40));
                     if let Ok(output) = std::process::Command::new("xdotool")
@@ -545,6 +572,11 @@ impl AcerQuickSettingsApp {
                                     let _ = std::process::Command::new("xprop")
                                         .args(&["-id", id, "-f", "_NET_WM_WINDOW_TYPE", "4a", "-set", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_UTILITY"])
                                         .output();
+                                    if let Some(pos) = target_pos {
+                                        let _ = std::process::Command::new("xdotool")
+                                            .args(&["windowmove", id, &(pos.x as i32).to_string(), &(pos.y as i32).to_string()])
+                                            .status();
+                                    }
                                     let _ = std::process::Command::new("xdotool")
                                         .args(&["windowactivate", "--sync", id])
                                         .status();
@@ -656,6 +688,9 @@ impl AcerQuickSettingsApp {
         } else {
             settings.last_state.selected_preset
         };
+        let hotkey_config = crate::hotkeys::HotkeyConfig::load();
+        let hotkeys_enabled = hotkey_config.enabled;
+
         Self {
             selected_tab: Tab::Display,
             theme: settings.theme,
@@ -667,8 +702,9 @@ impl AcerQuickSettingsApp {
             selected_preset: initial_preset,
             is_hdr_active: is_hdr,
             unified_hdr_bridge: settings.unified_hdr_bridge,
-            hotkeys_enabled: true,
-            hotkey_config: crate::hotkeys::HotkeyConfig::load(),
+            hdr_exit_preset: settings.hdr_exit_preset,
+            hotkeys_enabled,
+            hotkey_config,
             editing_hotkeys: false,
             overdrive: settings.last_state.overdrive,
             blue_light: settings.last_state.blue_light,
@@ -722,6 +758,7 @@ impl AcerQuickSettingsApp {
             theme: self.theme,
             unified_hdr_bridge: self.unified_hdr_bridge,
             low_gpu_mode: self.low_gpu_mode,
+            hdr_exit_preset: self.hdr_exit_preset.clone(),
             last_state: CachedMonitorState {
                 brightness: self.brightness,
                 contrast: self.contrast,
@@ -1621,11 +1658,54 @@ impl AcerQuickSettingsApp {
             self.unified_hdr_bridge = !self.unified_hdr_bridge;
             self.save_settings();
             if self.unified_hdr_bridge {
-                self.show_toast("Unified HDR Bridge ON (Syncs Windows + Monitor)");
+                self.show_toast("Unified HDR Bridge ON (Syncs OS + Monitor)");
             } else {
                 self.show_toast("Unified HDR Bridge OFF (Monitor Only)");
             }
         }
+    }
+
+    fn render_hdr_exit_preset_card(&mut self, ui: &mut egui::Ui, accent: Color32) {
+        egui::Frame::none()
+            .fill(Color32::from_rgb(16, 19, 26))
+            .stroke(Stroke::new(1.0, Color32::from_rgb(28, 34, 46)))
+            .rounding(Rounding::same(6.0))
+            .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new("↩ Return Preset from HDR")
+                                .size(11.5)
+                                .color(Color32::WHITE),
+                        );
+                        ui.label(
+                            egui::RichText::new("Preset applied when exiting HDR mode")
+                                .size(9.5)
+                                .color(Color32::from_rgb(148, 163, 184)),
+                        );
+                    });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let cur_label = sdr_preset_label(&self.hdr_exit_preset);
+                        let mut selected = self.hdr_exit_preset.clone();
+                        egui::ComboBox::from_id_source("hdr_exit_preset_combo")
+                            .selected_text(egui::RichText::new(cur_label).size(10.5).color(accent))
+                            .width(115.0)
+                            .show_ui(ui, |ui| {
+                                for &(cmd, label) in SDR_EXIT_PRESETS {
+                                    ui.selectable_value(&mut selected, cmd.to_string(), label);
+                                }
+                            });
+                        if selected != self.hdr_exit_preset {
+                            self.hdr_exit_preset = selected;
+                            self.save_settings();
+                            let lbl = sdr_preset_label(&self.hdr_exit_preset);
+                            self.show_toast(format!("HDR Return Preset: {lbl}"));
+                        }
+                    });
+                });
+            });
     }
 
     fn render_low_gpu_card(&mut self, ui: &mut egui::Ui, accent: Color32) {
@@ -2060,14 +2140,13 @@ impl AcerQuickSettingsApp {
             if next_hdr {
                 self.selected_preset = "✨ HDR Game".into();
                 self.brightness = 100;
-                self.show_toast("Enabling HDR (Windows OS + Display)...");
+                self.show_toast("Enabling HDR (OS + Display)...");
                 self.send_cmd(&["hdr", "both", "on"]);
             } else {
-                self.selected_preset = "⚡ Standard".into();
-                self.brightness = 80;
-                self.show_toast("Disabling HDR (Standard SDR Mode)...");
+                let exit_label = sdr_preset_label(&self.hdr_exit_preset);
+                self.selected_preset = exit_label.into();
+                self.show_toast(format!("Disabling HDR (Returning to {exit_label})..."));
                 self.send_cmd(&["hdr", "both", "off"]);
-                self.send_cmd(&["brightness", "80"]);
             }
             self.save_settings();
             self.refresh_hardware();
@@ -2333,6 +2412,8 @@ impl AcerQuickSettingsApp {
 
     fn render_tools_tab(&mut self, ui: &mut egui::Ui, accent: Color32) {
         self.render_hdr_card(ui, accent);
+        ui.add_space(4.0);
+        self.render_hdr_exit_preset_card(ui, accent);
         ui.add_space(4.0);
         self.render_low_gpu_card(ui, accent);
         ui.add_space(4.0);
@@ -2769,6 +2850,12 @@ pub fn run_gui() -> Result<(), String> {
             windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(existing);
             return Ok(());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        // Force XWayland/X11 backend on Wayland so top-right tray popup positioning works
+        std::env::remove_var("WAYLAND_DISPLAY");
     }
 
     let width = 440.0;
