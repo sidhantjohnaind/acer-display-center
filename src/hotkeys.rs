@@ -117,15 +117,28 @@ impl Default for HotkeyConfig {
 
 impl HotkeyConfig {
     pub fn config_path() -> PathBuf {
+        #[cfg(windows)]
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             let p = PathBuf::from(local).join("Programs").join("acer_monitor_cli").join("hotkeys.json");
             if let Some(parent) = p.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            p
-        } else {
-            PathBuf::from("hotkeys.json")
+            return p;
         }
+        #[cfg(not(windows))]
+        {
+            let base = std::env::var("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join(".config")));
+            if let Ok(cfg_dir) = base {
+                let p = cfg_dir.join("acer_monitor_cli").join("hotkeys.json");
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                return p;
+            }
+        }
+        PathBuf::from("hotkeys.json")
     }
 
     pub fn load() -> Self {
@@ -143,7 +156,10 @@ impl HotkeyConfig {
     pub fn save(&self) -> Result<(), String> {
         let path = Self::config_path();
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&path, json).map_err(|e| e.to_string())
+        std::fs::write(&path, json).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "linux")]
+        sync_gnome_shortcuts(self);
+        Ok(())
     }
 
     pub fn find_shortcut_for_command(&self, cmd: &[&str]) -> Option<String> {
@@ -184,6 +200,26 @@ impl HotkeyBinding {
         parts.join(" + ")
     }
 
+    pub fn to_gnome_accel(&self) -> String {
+        let mut acc = String::new();
+        if self.mod_ctrl { acc.push_str("<Primary>"); }
+        if self.mod_alt { acc.push_str("<Alt>"); }
+        if self.mod_shift { acc.push_str("<Shift>"); }
+        if self.mod_win { acc.push_str("<Super>"); }
+        let k = match self.key.to_ascii_uppercase().as_str() {
+            "UP" => "Up".to_string(),
+            "DOWN" => "Down".to_string(),
+            "LEFT" => "Left".to_string(),
+            "RIGHT" => "Right".to_string(),
+            "SPACE" => "space".to_string(),
+            s if s.starts_with('F') && s[1..].chars().all(|c| c.is_ascii_digit()) => s.to_string(),
+            s if s.len() == 1 => s.to_ascii_lowercase(),
+            _ => self.key.clone(),
+        };
+        acc.push_str(&k);
+        acc
+    }
+
     pub fn win32_modifiers(&self) -> u32 {
         let mut m = 0x4000; // MOD_NOREPEAT
         if self.mod_alt { m |= 0x0001; }
@@ -216,4 +252,65 @@ impl HotkeyBinding {
             _ => 'M' as u32,
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+pub fn sync_gnome_shortcuts(config: &HotkeyConfig) {
+    let is_gnome = std::env::var("XDG_CURRENT_DESKTOP")
+        .map(|d| {
+            let l = d.to_lowercase();
+            l.contains("gnome") || l.contains("ubuntu")
+        })
+        .unwrap_or(false);
+    if !is_gnome {
+        return;
+    }
+
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(|s| s.to_string()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/usr/local/bin/amctl".to_string());
+
+    let entries: Vec<(String, String, String)> = if config.enabled {
+        config
+            .bindings
+            .iter()
+            .map(|b| {
+                let name = format!("Acer Display Center: {}", b.name);
+                let cmd = format!("{exe} {}", b.command.join(" "));
+                let accel = b.to_gnome_accel();
+                (name, cmd, accel)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let entries_json = match serde_json::to_string(&entries) {
+        Ok(j) => j,
+        Err(_) => return,
+    };
+
+    let script = r#"
+import json, sys
+from gi.repository import Gio
+entries = json.loads(sys.argv[1])
+s = Gio.Settings.new("org.gnome.settings-daemon.plugins.media-keys")
+prefix = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/amctl-"
+paths = [p for p in s.get_strv("custom-keybindings") if not p.startswith(prefix)]
+for i, (name, cmd, accel) in enumerate(entries):
+    path = f"{prefix}{i}/"
+    cs = Gio.Settings.new_with_path("org.gnome.settings-daemon.plugins.media-keys.custom-keybinding", path)
+    cs.set_string("name", name)
+    cs.set_string("command", cmd)
+    cs.set_string("binding", accel)
+    paths.append(path)
+s.set_strv("custom-keybindings", paths)
+Gio.Settings.sync()
+"#;
+
+    let _ = std::process::Command::new("python3")
+        .args(&["-c", script, &entries_json])
+        .output();
 }

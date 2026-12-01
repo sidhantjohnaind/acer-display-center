@@ -314,13 +314,108 @@ pub fn set_sdr_white_level(percent: u32) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
+fn gnome_get_hdr() -> Option<bool> {
+    use std::process::Command;
+    let script = r#"
+from gi.repository import Gio
+bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+proxy = Gio.DBusProxy.new_sync(bus, Gio.DBusProxyFlags.NONE, None, "org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig", "org.gnome.Mutter.DisplayConfig", None)
+state = proxy.call_sync("GetCurrentState", None, Gio.DBusCallFlags.NO_AUTO_START, -1, None)
+_, monitors, _, _ = state.unpack()
+for _, _, props in monitors:
+    if props.get("color-mode", 0) == 1:
+        print("1")
+        raise SystemExit(0)
+print("0")
+"#;
+    if let Ok(out) = Command::new("python3").args(&["-c", script]).output() {
+        if out.status.success() {
+            return Some(String::from_utf8_lossy(&out.stdout).trim() == "1");
+        }
+    }
+    if let Ok(out) = Command::new("gdctl").args(&["show", "-p"]).output() {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if line.contains("color-mode") && line.contains("bt2100") {
+                    return Some(true);
+                }
+            }
+            return Some(false);
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn gnome_set_hdr(enable: bool) -> bool {
+    use std::process::Command;
+    let target_mode = if enable { "1" } else { "0" };
+    let script = format!(
+        r#"
+from gi.repository import Gio, GLib
+target = {target_mode}
+bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+proxy = Gio.DBusProxy.new_sync(bus, Gio.DBusProxyFlags.NONE, None, "org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig", "org.gnome.Mutter.DisplayConfig", None)
+state = proxy.call_sync("GetCurrentState", None, Gio.DBusCallFlags.NO_AUTO_START, -1, None)
+serial, monitors, logical_monitors, props = state.unpack()
+
+mon_info = {{}}
+for spec, modes, mprops in monitors:
+    connector = spec[0]
+    cur_mode = None
+    for m in modes:
+        if m[6].get("is-current", False):
+            cur_mode = m[0]
+            break
+    if not cur_mode and modes:
+        cur_mode = modes[0][0]
+    mon_info[connector] = (cur_mode, mprops)
+
+lm_tuples = []
+for x, y, scale, transform, is_primary, specs, _ in logical_monitors:
+    m_tuples = []
+    for spec in specs:
+        conn = spec[0]
+        mode_id, mprops = mon_info[conn]
+        opts = {{}}
+        supported = mprops.get("supported-color-modes", [])
+        if 1 in supported:
+            opts["color-mode"] = GLib.Variant("u", target)
+        elif "color-mode" in mprops:
+            opts["color-mode"] = GLib.Variant("u", mprops["color-mode"])
+        if "rgb-range" in mprops:
+            opts["rgb-range"] = GLib.Variant("u", mprops["rgb-range"])
+        m_tuples.append((conn, mode_id, opts))
+    lm_tuples.append((x, y, scale, transform, is_primary, m_tuples))
+
+apply_props = {{}}
+if props.get("supports-changing-layout-mode", False) and "layout-mode" in props:
+    apply_props["layout-mode"] = GLib.Variant("u", props["layout-mode"])
+
+params = GLib.Variant("(uua(iiduba(ssa{{sv}}))a{{sv}})", (serial, 1, lm_tuples, apply_props))
+proxy.call_sync("ApplyMonitorsConfig", params, Gio.DBusCallFlags.NO_AUTO_START, -1, None)
+"#
+    );
+    Command::new("python3")
+        .args(&["-c", &script])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
 pub fn get_os_hdr() -> bool {
     #[cfg(unix)]
     {
         use std::process::Command;
         if let Ok(desktop) = std::env::var("XDG_CURRENT_DESKTOP") {
             let d = desktop.to_lowercase();
-            if d.contains("kde") {
+            if d.contains("gnome") || d.contains("ubuntu") {
+                if let Some(active) = gnome_get_hdr() {
+                    return active;
+                }
+            } else if d.contains("kde") {
                 if let Ok(out) = Command::new("kscreen-doctor").arg("-j").output() {
                     let text = String::from_utf8_lossy(&out.stdout);
                     if text.contains("\"hdr\":true") || text.contains("\"hdr\": true") {
@@ -357,19 +452,23 @@ pub fn set_sdr_white_level(_percent: u32) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-pub fn set_os_hdr(_enable: bool) {
+pub fn set_os_hdr(enable: bool) {
     #[cfg(unix)]
     {
         use std::process::Command;
         if let Ok(desktop) = std::env::var("XDG_CURRENT_DESKTOP") {
             let d = desktop.to_lowercase();
-            if d.contains("hyprland") {
-                let val = if _enable { "1" } else { "0" };
+            if d.contains("gnome") || d.contains("ubuntu") {
+                if get_os_hdr() != enable {
+                    let _ = gnome_set_hdr(enable);
+                }
+            } else if d.contains("hyprland") {
+                let val = if enable { "1" } else { "0" };
                 let _ = Command::new("hyprctl")
                     .args(&["keyword", "experimental:hdr", val])
                     .output();
             } else if d.contains("kde") {
-                let status = if _enable { "enable" } else { "disable" };
+                let status = if enable { "enable" } else { "disable" };
                 let _ = Command::new("kscreen-doctor")
                     .arg(format!("output.1.hdr.{status}"))
                     .output();

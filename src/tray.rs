@@ -1032,10 +1032,14 @@ mod linux_tray {
     }
 
     pub fn are_hotkeys_enabled() -> bool {
-        false
+        crate::hotkeys::HotkeyConfig::load().enabled
     }
 
-    pub fn set_hotkeys_enabled(_on: bool) {}
+    pub fn set_hotkeys_enabled(on: bool) {
+        let mut cfg = crate::hotkeys::HotkeyConfig::load();
+        cfg.enabled = on;
+        let _ = cfg.save();
+    }
 
     fn cmd(args: &[&str]) {
         let vec: Vec<String> = args.iter().map(|s| s.to_string()).collect();
@@ -1280,6 +1284,7 @@ mod linux_tray {
 
     pub fn run_tray() -> Result<(), String> {
         println!("Starting Pure Rust Acer Monitor System Tray (StatusNotifierItem)...");
+        crate::hotkeys::sync_gnome_shortcuts(&crate::hotkeys::HotkeyConfig::load());
         let _handle = match AcerTray.spawn() {
             Ok(h) => h,
             Err(e) => {
