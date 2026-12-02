@@ -1298,13 +1298,44 @@ impl eframe::App for AcerQuickSettingsApp {
                         };
                         ui.painter().rect_filled(upd_rect, Rounding::same(4.0), upd_bg);
                         ui.painter().rect_stroke(upd_rect, Rounding::same(4.0), upd_stroke);
-                        ui.painter().text(
-                            upd_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            upd_icon,
-                            egui::FontId::proportional(10.5),
-                            upd_col,
-                        );
+                        let c = upd_rect.center();
+                        let stroke_ico = Stroke::new(1.6, upd_col);
+                        match &self.update_state {
+                            UpdateCheckState::UpToDate(_) => {
+                                // Crisp vector checkmark
+                                let p1 = c + Vec2::new(-4.0, 0.2);
+                                let p2 = c + Vec2::new(-1.0, 3.2);
+                                let p3 = c + Vec2::new(4.5, -3.2);
+                                ui.painter().line_segment([p1, p2], stroke_ico);
+                                ui.painter().line_segment([p2, p3], stroke_ico);
+                            }
+                            UpdateCheckState::Checking => {
+                                // Spinning indicator
+                                let angle = (ui.input(|i| i.time) * 10.0) as f32;
+                                let r = 4.5;
+                                ui.painter().circle_stroke(
+                                    c,
+                                    r,
+                                    Stroke::new(1.2, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 80)),
+                                );
+                                let p1 = c + Vec2::new(angle.cos() * r, angle.sin() * r);
+                                ui.painter().circle_filled(p1, 1.8, upd_col);
+                            }
+                            UpdateCheckState::Available { .. } => {
+                                // Upward arrow for available update
+                                ui.painter().line_segment([c + Vec2::new(0.0, 4.5), c + Vec2::new(0.0, -4.0)], stroke_ico);
+                                ui.painter().line_segment([c + Vec2::new(-3.5, -0.5), c + Vec2::new(0.0, -4.0)], stroke_ico);
+                                ui.painter().line_segment([c + Vec2::new(3.5, -0.5), c + Vec2::new(0.0, -4.0)], stroke_ico);
+                            }
+                            _ => {
+                                // Downward download/check arrow + tray bar
+                                ui.painter().line_segment([c + Vec2::new(0.0, -4.5), c + Vec2::new(0.0, 2.0)], stroke_ico);
+                                ui.painter().line_segment([c + Vec2::new(-3.2, -1.2), c + Vec2::new(0.0, 2.0)], stroke_ico);
+                                ui.painter().line_segment([c + Vec2::new(3.2, -1.2), c + Vec2::new(0.0, 2.0)], stroke_ico);
+                                ui.painter().line_segment([c + Vec2::new(-4.0, 4.5), c + Vec2::new(4.0, 4.5)], stroke_ico);
+                            }
+                        }
+                        let _ = upd_icon;
                         if upd_resp.clicked() {
                             match &self.update_state {
                                 UpdateCheckState::Available { url, .. } => {
