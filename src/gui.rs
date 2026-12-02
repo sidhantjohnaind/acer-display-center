@@ -1255,6 +1255,87 @@ impl eframe::App for AcerQuickSettingsApp {
                             }
                         }
 
+                        // 1b. Check for Updates Icon Button [ ⬇ ] / [ ⬆ ]
+                        let (upd_rect, upd_resp) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), egui::Sense::click());
+                        let is_upd_hov = upd_resp.hovered();
+                        let cur_ver = env!("CARGO_PKG_VERSION");
+                        let (upd_icon, upd_bg, upd_stroke, upd_col, upd_tip) = match &self.update_state {
+                            UpdateCheckState::Available { version, .. } => (
+                                "⬆",
+                                if is_upd_hov { Color32::from_rgb(20, 60, 44) } else { Color32::from_rgb(16, 44, 34) },
+                                Stroke::new(1.0, Color32::from_rgb(16, 185, 129)),
+                                Color32::from_rgb(52, 211, 153),
+                                format!("Update available: {version} — Click to open release"),
+                            ),
+                            UpdateCheckState::Checking => (
+                                "⏳",
+                                Color32::from_rgb(22, 25, 34),
+                                Stroke::new(1.0, accent),
+                                accent,
+                                "Checking GitHub Releases...".to_string(),
+                            ),
+                            UpdateCheckState::UpToDate(v) => (
+                                "✓",
+                                if is_upd_hov { Color32::from_rgb(28, 34, 48) } else { Color32::from_rgb(22, 25, 34) },
+                                Stroke::new(1.0, if is_upd_hov { accent } else { Color32::from_rgb(38, 44, 58) }),
+                                Color32::from_rgb(74, 222, 128),
+                                format!("Up to date (v{v}) — Click to recheck"),
+                            ),
+                            UpdateCheckState::Error(e) => (
+                                "⬇",
+                                if is_upd_hov { Color32::from_rgb(28, 34, 48) } else { Color32::from_rgb(22, 25, 34) },
+                                Stroke::new(1.0, if is_upd_hov { accent } else { Color32::from_rgb(38, 44, 58) }),
+                                Color32::from_rgb(248, 113, 113),
+                                format!("Update check failed ({e}) — Click to retry"),
+                            ),
+                            UpdateCheckState::Idle => (
+                                "⬇",
+                                if is_upd_hov { Color32::from_rgb(28, 34, 48) } else { Color32::from_rgb(22, 25, 34) },
+                                Stroke::new(1.0, if is_upd_hov { accent } else { Color32::from_rgb(38, 44, 58) }),
+                                if is_upd_hov { Color32::WHITE } else { Color32::from_rgb(148, 163, 184) },
+                                format!("Check for Updates (v{cur_ver})"),
+                            ),
+                        };
+                        ui.painter().rect_filled(upd_rect, Rounding::same(4.0), upd_bg);
+                        ui.painter().rect_stroke(upd_rect, Rounding::same(4.0), upd_stroke);
+                        ui.painter().text(
+                            upd_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            upd_icon,
+                            egui::FontId::proportional(10.5),
+                            upd_col,
+                        );
+                        if upd_resp.clicked() {
+                            match &self.update_state {
+                                UpdateCheckState::Available { url, .. } => {
+                                    let url_owned = url.clone();
+                                    open_release_url(&url_owned);
+                                }
+                                UpdateCheckState::Checking => {}
+                                _ => {
+                                    self.update_state = UpdateCheckState::Checking;
+                                    self.show_toast("Checking for updates...");
+                                    let tx = self.tx_update.clone();
+                                    std::thread::spawn(move || {
+                                        let cur = env!("CARGO_PKG_VERSION");
+                                        match fetch_latest_release() {
+                                            Ok((tag, url)) => {
+                                                if parse_semver(&tag) > parse_semver(cur) {
+                                                    let _ = tx.send(UpdateCheckState::Available { version: tag, url });
+                                                } else {
+                                                    let _ = tx.send(UpdateCheckState::UpToDate(cur.to_string()));
+                                                }
+                                            }
+                                            Err(e) => {
+                                                let _ = tx.send(UpdateCheckState::Error(e));
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                        upd_resp.on_hover_text(upd_tip);
+
                         // 2. Low GPU / Monitor FPS Toggle Button [ 🍃 30 ] vs [ ⚡ Max ]
                         let fps_lbl = if self.low_gpu_mode { "🍃 30" } else { "⚡ Max" };
                         let (fps_rect, fps_resp) = ui.allocate_exact_size(Vec2::new(44.0, 22.0), egui::Sense::click());
@@ -2626,76 +2707,6 @@ impl AcerQuickSettingsApp {
                 self.send_cmd(&["reset"]);
             }
         });
-
-        ui.add_space(6.0);
-        let cur_ver = env!("CARGO_PKG_VERSION");
-        match &self.update_state {
-            UpdateCheckState::Available { version, url } => {
-                let ver_owned = version.clone();
-                let url_owned = url.clone();
-                let upd_btn = ui.add(
-                    egui::Button::new(
-                        egui::RichText::new(format!("⬆ Update Available: {ver_owned} (Open Release)"))
-                            .size(10.5)
-                            .strong()
-                            .color(Color32::WHITE),
-                    )
-                    .fill(Color32::from_rgb(16, 185, 129))
-                    .min_size(Vec2::new(ui.available_width(), 26.0))
-                    .rounding(Rounding::same(4.0)),
-                );
-                if upd_btn.clicked() {
-                    open_release_url(&url_owned);
-                }
-            }
-            UpdateCheckState::Checking => {
-                ui.add_enabled(
-                    false,
-                    egui::Button::new(
-                        egui::RichText::new("⏳ Checking GitHub Releases...")
-                            .size(10.5)
-                            .color(Color32::from_rgb(148, 163, 184)),
-                    )
-                    .fill(Color32::from_rgb(22, 26, 36))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(38, 44, 60)))
-                    .min_size(Vec2::new(ui.available_width(), 26.0))
-                    .rounding(Rounding::same(4.0)),
-                );
-            }
-            _ => {
-                let label = match &self.update_state {
-                    UpdateCheckState::UpToDate(v) => format!("✅ Up to Date (v{v}) — Check Again"),
-                    UpdateCheckState::Error(_) => format!("🔄 Retry Update Check (v{cur_ver})"),
-                    _ => format!("🔄 Check for Updates (v{cur_ver})"),
-                };
-                let chk_btn = ui.add(
-                    egui::Button::new(egui::RichText::new(label).size(10.5).color(Color32::WHITE))
-                        .fill(Color32::from_rgb(22, 26, 36))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(38, 44, 60)))
-                        .min_size(Vec2::new(ui.available_width(), 26.0))
-                        .rounding(Rounding::same(4.0)),
-                );
-                if chk_btn.clicked() {
-                    self.update_state = UpdateCheckState::Checking;
-                    let tx = self.tx_update.clone();
-                    std::thread::spawn(move || {
-                        let cur = env!("CARGO_PKG_VERSION");
-                        match fetch_latest_release() {
-                            Ok((tag, url)) => {
-                                if parse_semver(&tag) > parse_semver(cur) {
-                                    let _ = tx.send(UpdateCheckState::Available { version: tag, url });
-                                } else {
-                                    let _ = tx.send(UpdateCheckState::UpToDate(cur.to_string()));
-                                }
-                            }
-                            Err(e) => {
-                                let _ = tx.send(UpdateCheckState::Error(e));
-                            }
-                        }
-                    });
-                }
-            }
-        }
     }
 
     fn render_hotkey_editor(&mut self, ui: &mut egui::Ui, accent: Color32) {
