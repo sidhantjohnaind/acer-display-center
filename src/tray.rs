@@ -384,7 +384,7 @@ mod win32_tray {
         AppendMenuW(m_presets, MF_STRING, 204, to_wide(&hk.menu_item("⚡ Standard", &["preset", "standard"])).as_ptr());
         AppendMenuW(m_presets, MF_STRING, 205, to_wide(&hk.menu_item("🌱 ECO Saver", &["preset", "eco"])).as_ptr());
         AppendMenuW(m_presets, MF_STRING, 207, to_wide(&hk.menu_item("🎨 Graphics / sRGB", &["preset", "graphics"])).as_ptr());
-        AppendMenuW(m_presets, MF_STRING, 208, to_wide(&hk.menu_item("✨ HDR Game (Hardware)", &["preset", "hdr"])).as_ptr());
+        AppendMenuW(m_presets, MF_STRING, 208, to_wide(&hk.menu_item("✨ HDR (Hardware)", &["preset", "hdr"])).as_ptr());
         AppendMenuW(m_presets, MF_STRING, 209, to_wide(&hk.menu_item("👤 User Custom", &["preset", "user"])).as_ptr());
         AppendMenuW(hmenu, MF_POPUP, m_presets as usize, to_wide("🎮 Picture Presets").as_ptr());
 
@@ -1091,7 +1091,7 @@ mod linux_tray {
                         StandardItem { label: hk.menu_item("⚡ Standard", &["preset", "standard"]), activate: Box::new(|_| cmd(&["preset", "standard"])), ..Default::default() }.into(),
                         StandardItem { label: hk.menu_item("🌱 ECO Saver", &["preset", "eco"]), activate: Box::new(|_| cmd(&["preset", "eco"])), ..Default::default() }.into(),
                         StandardItem { label: hk.menu_item("🎨 Graphics / sRGB", &["preset", "graphics"]), activate: Box::new(|_| cmd(&["preset", "graphics"])), ..Default::default() }.into(),
-                        StandardItem { label: hk.menu_item("✨ HDR Game (Hardware)", &["preset", "hdr"]), activate: Box::new(|_| cmd(&["preset", "hdr"])), ..Default::default() }.into(),
+                        StandardItem { label: hk.menu_item("✨ HDR (Hardware)", &["preset", "hdr"]), activate: Box::new(|_| cmd(&["preset", "hdr"])), ..Default::default() }.into(),
                         StandardItem { label: hk.menu_item("👤 User Custom", &["preset", "user"]), activate: Box::new(|_| cmd(&["preset", "user"])), ..Default::default() }.into(),
                     ],
                     ..Default::default()

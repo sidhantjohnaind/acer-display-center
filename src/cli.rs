@@ -346,7 +346,7 @@ pub fn dispatch_command(mut args: Vec<String>) -> Result<String, String> {
                 };
 
                 let (mode_val, mode_name) = if enable {
-                    (11, "HDR Game Mode")
+                    (11, "HDR Mode")
                 } else {
                     let exit_preset = crate::gui::GuiSettings::load().hdr_exit_preset;
                     match exit_preset.to_ascii_lowercase().as_str() {
