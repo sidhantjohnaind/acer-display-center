@@ -1525,7 +1525,7 @@ impl eframe::App for AcerQuickSettingsApp {
                         let toast_h = 26.0;
                         let toast_w = (ui.available_width() - 40.0).max(180.0);
                         let toast_rect = Rect::from_center_size(
-                            Pos2::new(ui.min_rect().center().x, ui.max_rect().bottom() - 34.0),
+                            Pos2::new(ui.min_rect().center().x, ui.max_rect().bottom() - 52.0),
                             Vec2::new(toast_w, toast_h),
                         );
 
