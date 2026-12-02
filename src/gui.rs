@@ -334,7 +334,7 @@ fn map_display_mode(dm: u32) -> &'static str {
         5 => "Action",
         6 => "Racing",
         7 => "Sports",
-        11 => "HDR Game",
+        11 => "HDR",
         _ => "Standard",
     }
 }
@@ -374,7 +374,7 @@ fn probe_hardware_state() -> MonitorStateUpdate {
                 let mon_is_hdr = dm == 11 || preset_name.eq_ignore_ascii_case("HDR") || preset_name.eq_ignore_ascii_case("HDR Game");
                 is_hardware_hdr = mon_is_hdr;
                 let active_hdr = mon_is_hdr || is_hdr;
-                update.selected_preset = Some(if active_hdr { "HDR Game".to_string() } else { preset_name.to_string() });
+                update.selected_preset = Some(if active_hdr { "HDR".to_string() } else { preset_name.to_string() });
                 update.is_hdr_active = Some(active_hdr);
             }
 
@@ -517,6 +517,103 @@ pub struct AcerQuickSettingsApp {
     pub detected_refresh_rate: u32,
     pub report_modal: Option<(String, String)>,
     rx_report: Receiver<(String, String)>,
+    pub update_state: UpdateCheckState,
+    tx_update: Sender<UpdateCheckState>,
+    rx_update: Receiver<UpdateCheckState>,
+}
+
+#[derive(Debug, Clone)]
+pub enum UpdateCheckState {
+    Idle,
+    Checking,
+    UpToDate(String),
+    Available { version: String, url: String },
+    Error(String),
+}
+
+fn parse_semver(s: &str) -> (u32, u32, u32) {
+    let clean = s.trim().trim_start_matches(['v', 'V']);
+    let mut parts = clean.split('.').map(|p| {
+        p.chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse::<u32>()
+            .unwrap_or(0)
+    });
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+fn fetch_latest_release() -> Result<(String, String), String> {
+    let api_url = "https://api.github.com/repos/sidhantjohnaind/acer-display-center/releases/latest";
+
+    #[cfg(windows)]
+    let raw = {
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new("curl.exe")
+            .args(&["-fsSL", "-H", "User-Agent: acer-display-center", api_url])
+            .creation_flags(0x08000000)
+            .output();
+        match out {
+            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
+            _ => {
+                let ps = format!(
+                    "(Invoke-WebRequest -UseBasicParsing -Uri '{api_url}' -Headers @{{'User-Agent'='acer-display-center'}}).Content"
+                );
+                let ps_out = std::process::Command::new("powershell")
+                    .args(&["-NoProfile", "-Command", &ps])
+                    .creation_flags(0x08000000)
+                    .output()
+                    .map_err(|e| format!("Network error: {e}"))?;
+                if !ps_out.status.success() {
+                    return Err("Failed to reach GitHub Releases".into());
+                }
+                String::from_utf8_lossy(&ps_out.stdout).to_string()
+            }
+        }
+    };
+
+    #[cfg(not(windows))]
+    let raw = {
+        let out = std::process::Command::new("curl")
+            .args(&["-fsSL", "-H", "User-Agent: acer-display-center", api_url])
+            .output()
+            .map_err(|e| format!("Failed to run curl: {e}"))?;
+        if !out.status.success() {
+            return Err("Failed to reach GitHub Releases".into());
+        }
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    let v: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("Invalid JSON: {e}"))?;
+    let tag = v["tag_name"]
+        .as_str()
+        .ok_or_else(|| "Missing tag_name in release".to_string())?
+        .to_string();
+    let html_url = v["html_url"]
+        .as_str()
+        .unwrap_or("https://github.com/sidhantjohnaind/acer-display-center/releases/latest")
+        .to_string();
+    Ok((tag, html_url))
+}
+
+fn open_release_url(url: &str) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("cmd")
+            .args(&["/C", "start", "", url])
+            .creation_flags(0x08000000)
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
 }
 
 impl AcerQuickSettingsApp {
@@ -596,6 +693,7 @@ impl AcerQuickSettingsApp {
         let (tx_status, rx_status) = channel::<String>();
         let (tx_state, rx_state) = channel::<MonitorStateUpdate>();
         let (tx_report, rx_report) = channel::<(String, String)>();
+        let (tx_update, rx_update) = channel::<UpdateCheckState>();
 
         let is_hdr = crate::hdr::get_os_hdr();
 
@@ -682,7 +780,7 @@ impl AcerQuickSettingsApp {
             settings.last_state.brightness
         };
         let initial_preset = if is_hdr {
-            "✨ HDR Game".to_string()
+            "✨ HDR".to_string()
         } else if settings.last_state.selected_preset.contains("HDR") {
             "⚡ Standard".to_string()
         } else {
@@ -750,6 +848,9 @@ impl AcerQuickSettingsApp {
             detected_refresh_rate,
             report_modal: None,
             rx_report,
+            update_state: UpdateCheckState::Idle,
+            tx_update,
+            rx_update,
         }
     }
 
@@ -895,6 +996,18 @@ impl eframe::App for AcerQuickSettingsApp {
 
         while let Ok((title, body)) = self.rx_report.try_recv() {
             self.report_modal = Some((title, body));
+        }
+
+        while let Ok(st) = self.rx_update.try_recv() {
+            match &st {
+                UpdateCheckState::UpToDate(v) => self.show_toast(format!("Up to date (v{v})")),
+                UpdateCheckState::Available { version, .. } => {
+                    self.show_toast(format!("Update available: {version}!"));
+                }
+                UpdateCheckState::Error(e) => self.show_toast(format!("Update check failed: {e}")),
+                _ => {}
+            }
+            self.update_state = st;
         }
 
         // Safety timeout for sync spinner (max 6s)
@@ -2028,7 +2141,7 @@ impl AcerQuickSettingsApp {
         let presets = [
             ("⚔ Action", "action"),
             ("⚡ Standard", "standard"),
-            ("✨ HDR Game", "hdr"),
+            ("✨ HDR", "hdr"),
             ("🌱 ECO", "eco"),
             ("🏁 Racing", "racing"),
             ("⚽ Sports", "sports"),
@@ -2138,7 +2251,7 @@ impl AcerQuickSettingsApp {
             let next_hdr = !self.is_hdr_active;
             self.is_hdr_active = next_hdr;
             if next_hdr {
-                self.selected_preset = "✨ HDR Game".into();
+                self.selected_preset = "✨ HDR".into();
                 self.brightness = 100;
                 self.show_toast("Enabling HDR (OS + Display)...");
                 self.send_cmd(&["hdr", "both", "on"]);
@@ -2513,6 +2626,76 @@ impl AcerQuickSettingsApp {
                 self.send_cmd(&["reset"]);
             }
         });
+
+        ui.add_space(6.0);
+        let cur_ver = env!("CARGO_PKG_VERSION");
+        match &self.update_state {
+            UpdateCheckState::Available { version, url } => {
+                let ver_owned = version.clone();
+                let url_owned = url.clone();
+                let upd_btn = ui.add(
+                    egui::Button::new(
+                        egui::RichText::new(format!("⬆ Update Available: {ver_owned} (Open Release)"))
+                            .size(10.5)
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(Color32::from_rgb(16, 185, 129))
+                    .min_size(Vec2::new(ui.available_width(), 26.0))
+                    .rounding(Rounding::same(4.0)),
+                );
+                if upd_btn.clicked() {
+                    open_release_url(&url_owned);
+                }
+            }
+            UpdateCheckState::Checking => {
+                ui.add_enabled(
+                    false,
+                    egui::Button::new(
+                        egui::RichText::new("⏳ Checking GitHub Releases...")
+                            .size(10.5)
+                            .color(Color32::from_rgb(148, 163, 184)),
+                    )
+                    .fill(Color32::from_rgb(22, 26, 36))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(38, 44, 60)))
+                    .min_size(Vec2::new(ui.available_width(), 26.0))
+                    .rounding(Rounding::same(4.0)),
+                );
+            }
+            _ => {
+                let label = match &self.update_state {
+                    UpdateCheckState::UpToDate(v) => format!("✅ Up to Date (v{v}) — Check Again"),
+                    UpdateCheckState::Error(_) => format!("🔄 Retry Update Check (v{cur_ver})"),
+                    _ => format!("🔄 Check for Updates (v{cur_ver})"),
+                };
+                let chk_btn = ui.add(
+                    egui::Button::new(egui::RichText::new(label).size(10.5).color(Color32::WHITE))
+                        .fill(Color32::from_rgb(22, 26, 36))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(38, 44, 60)))
+                        .min_size(Vec2::new(ui.available_width(), 26.0))
+                        .rounding(Rounding::same(4.0)),
+                );
+                if chk_btn.clicked() {
+                    self.update_state = UpdateCheckState::Checking;
+                    let tx = self.tx_update.clone();
+                    std::thread::spawn(move || {
+                        let cur = env!("CARGO_PKG_VERSION");
+                        match fetch_latest_release() {
+                            Ok((tag, url)) => {
+                                if parse_semver(&tag) > parse_semver(cur) {
+                                    let _ = tx.send(UpdateCheckState::Available { version: tag, url });
+                                } else {
+                                    let _ = tx.send(UpdateCheckState::UpToDate(cur.to_string()));
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.send(UpdateCheckState::Error(e));
+                            }
+                        }
+                    });
+                }
+            }
+        }
     }
 
     fn render_hotkey_editor(&mut self, ui: &mut egui::Ui, accent: Color32) {
