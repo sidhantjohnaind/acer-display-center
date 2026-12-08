@@ -956,6 +956,8 @@ mod win32_tray {
 
             println!("● Hardware state initialized (Background polling disabled by default for 0.00% CPU usage).");
 
+            crate::app_rules::spawn_watcher_thread(Some(&EXIT_REQUESTED));
+
             std::thread::spawn(|| {
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(3));
@@ -1297,6 +1299,8 @@ mod linux_tray {
         println!("● 100% Pure Standalone Rust System Tray active.");
         println!("● Left-Click -> Opens Frame Studio Quick Settings GUI");
         println!("● Right-Click -> Shows Menu");
+
+        crate::app_rules::spawn_watcher_thread(None);
 
         loop {
             std::thread::sleep(std::time::Duration::from_secs(1));

@@ -2,10 +2,10 @@
 
 [![Rust](https://img.shields.io/badge/Rust-2021-orange.svg)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2011%2F10%20%7C%20Linux-blue.svg)]()
+[![Platform](https://img.shields.io/badge/Platform-Windows%2011%2F10%20%7C%20Linux%20%7C%20macOS-blue.svg)]()
 [![Arch](https://img.shields.io/badge/Arch-x86__64%20%7C%20ARM64%20%7C%20RISC--V%2064-purple.svg)]()
 
-> A high-performance, pure Rust GUI & CLI suite for controlling Acer (and generic VESA MCCS) monitors via DDC/CI on Windows (AMD64 & ARM64) and Linux (x86_64, ARM64, RISC-V 64). Includes the **Acer Display Center GUI Flyout**, **Native System Tray Daemon**, **Global Hotkeys Customizer**, **Sub-Millisecond IPC Engine**, and **Automated Hardware Watchers**.
+> A high-performance, pure Rust GUI & CLI suite for controlling Acer (and generic VESA MCCS) monitors via DDC/CI on Windows (AMD64 & ARM64), macOS (Apple Silicon & Intel via `m1ddc` / `ddcctl`), and Linux (x86_64, ARM64, RISC-V 64). Includes the **Acer Display Center GUI Flyout**, **Native System Tray Daemon**, **App Launch Auto-Mode Rules**, **Global Hotkeys Customizer**, **Sub-Millisecond IPC Engine**, and **Automated Hardware Watchers**.
 
 <p align="center">
   <img src="assets/acer_display_center.png" alt="Acer Display Center Quick Settings UI" width="420" />
@@ -53,13 +53,15 @@ curl -sSL https://raw.githubusercontent.com/sidhantjohnaind/acer-display-center/
 
 ## ✨ Key Features
 
-* **🎨 Acer Display Center GUI Flyout**: Pure Rust dark studio Quick Settings flyout (<kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>M</kbd>) with live hardware sliders, smooth animated physics, visual 4×2 preset grid, eye shield toggles, and `[ 📌 Pin ]` window control (unpinned by default for natural auto-dismiss).
-* **🔄 Dynamic Hardware Sync & Live Spinner**: Dynamic 2.2s sync animation with 1.5s hardware bus stabilization delay and retry backoff for 100% reliable physical DDC/CI reading.
-* **🪟 Native Windows System Tray Daemon (`amctl tray`)**:
-  - Low-level Win32 keyboard hook (`WH_KEYBOARD_LL`) with asynchronous DDC/CI hardware bus dispatch.
+* **🎨 Acer Display Center Pro Studio UI**: Pure Rust dark studio Quick Settings flyout (<kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>M</kbd>) with a **5-section Left Vector Icon Rail** (`Display`, `Gaming`, `Color`, `Auto`, `Tools`), **Live Vector Monitor Hero Card**, **Control Center Pill Sliders**, **9 Complementary Color Themes** (tint-matched canvas, surfaces, borders & text), **UI Scale** (`100%` / `115%` / `125%`), and `[ 📌 Pin ]` auto-dismiss control.
+* **🎯 App Launch Auto-Mode Rules (Windows & Linux)**: Automatically switch Display Mode (plus optional **Brightness %** and **Blue Light** overrides) when selected executables or apps launch, with optional **On Exit** restore (`Keep`, `Previous`, or target mode) via a dedicated popup window (`app_rules.json`).
+* **🔄 Dynamic Hardware Sync & Smart Monitor Filtering**: Automatically filters out unsupported non-DDC/CI monitors, prioritizes Acer displays, and syncs physical registers reliably.
+* **🪟 Native System Tray Daemon (`amctl tray`)**:
+  - Multi-resolution crisp tray icon (`16×16`–`64×64`), global hotkeys, and background app-launch watcher.
   - Cascading right-click menu with **live real-time state indicators** (`(Current: 75%)`, `● (Current)`).
-  - Modern **Dark Studio Report Viewer modal** with monospace syntax formatting, screen centering, and one-click `[ 📋 Copy to Clipboard ]` button.
-* **⚙️ Built-In Global Hotkeys Customizer**: Edit, add, or customize system-wide key combinations with instant JSON persistence.
+  - Modern **Dark Studio Report Viewer modal** (`diag`, `energy`, `caps`, `edid`, `info`) with one-click copy.
+* **⚙️ Standalone Hotkeys Customizer**: Dedicated `640×600` popup window to edit, add, or rebind system-wide shortcuts with instant JSON persistence.
+* **📊 Interactive Visualizers**: Live **AimPoint Reticle Preview** (`Dot`, `Cross`, `Triangle`), live **Gamma Response Curve Graph** (`1.8`–`2.6`), and live **RGB Spectrum Balance Bar**.
 * **🖥️ Full Display & Audio Control**: Adjust Brightness, Contrast, Volume, Mute, Power, and Input source (`DP`, `HDMI1`, `HDMI2`, `Auto`, `Next`).
 * **🎮 Acer Hardware Banked VCPs**: Direct hardware access to Black Boost, OverDrive (`od`), AimPoint Crosshair (`aim`), Blue Light Filter (`bluelight`), Gamma, Color Temperature (`colortemp`), and Refresh Rate Counter (`refreshnum`).
 * **🎛️ 8 Physical Hardware Presets**: Direct access to the monitor's 8 physical OSD modes (`action`, `standard`, `hdr`, `eco`, `racing`, `sports`, `graphics`, `user`) with EEPROM profile support.
@@ -78,20 +80,22 @@ curl -sSL https://raw.githubusercontent.com/sidhantjohnaind/acer-display-center/
 Press **<kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>M</kbd>** or left-click the System Tray icon to open the flyout:
 
 <p align="center">
-  <img src="assets/tab_display.png" width="48%" alt="Display Tab - Brightness, Contrast, Volume, Presets & Inputs" />
-  <img src="assets/tab_gaming.png" width="48%" alt="Gaming Tab - OverDrive, Black Boost, AimPoint Crosshair & Refresh Rate Counter" />
+  <img src="assets/tab_display.png" width="32%" alt="Display Tab - Monitor Hero Card, Pill Sliders, Presets & Quick Controls" />
+  <img src="assets/tab_gaming.png" width="32%" alt="Gaming Tab - OverDrive, Black Boost, AimPoint Reticle Preview & FPS HUD" />
+  <img src="assets/tab_color.png" width="32%" alt="Color Tab - Color Temp, Blue Light Shield, Live Gamma Curve & RGB Balance" />
 </p>
 <p align="center">
-  <img src="assets/tab_color.png" width="48%" alt="Color Tab - Color Temp, Blue Light Shield, Gamma & Color Space" />
-  <img src="assets/tab_tools.png" width="48%" alt="Tools Tab - Unified HDR Bridge, 9 Accent Themes, Keylock, Diagnostics & Calibration" />
+  <img src="assets/tab_auto.png" width="32%" alt="Auto Tab - App Launch Auto-Mode, Hotkeys, Unified HDR & Low GPU Mode" />
+  <img src="assets/tab_tools.png" width="32%" alt="Tools Tab - Complementary Themes, UI Scale, Maintenance & Reports" />
+  <img src="assets/app_rules_popup.png" width="32%" alt="App Launch Auto-Mode Rules Popup Window" />
 </p>
 
-- **Header Controls**: `[ 📌 Pin Window ]`, `[ 🎨 9 Accent Color Themes ]`, and `[ 🔄 Re-sync ]` with live spinning loader.
-- **Display Tab**: Smooth animated Brightness, Contrast, Volume & Mute sliders, 8 Hardware Picture Presets (4×2 Grid), and Active Video Input Switcher.
-- **Gaming & Esports**: Response Time OverDrive (`Extreme` / `Normal` / `Off`), Black Boost Shadow Equalizer (0–10), Hardware AimPoint Crosshairs (`Dot` / `Cross` / `Triangle`), and Refresh Rate (Hz / FPS) HUD.
-- **Color & Eye Shield**: Blue Light Filter (Level 1–4), Color Temperature (Warm / Normal / Cool / BlueLight / User), Gamma Curve (1.8 / 2.0 / 2.2 / 2.4 / 2.6), Color Space (sRGB / DCI-P3 / Rec.709 / HDR / EBU / SMPTE-C).
-- **Hardware & Power Tools**: Unified HDR Master Switch, Global Hotkeys Master Toggle, 9 UI Accent Themes, Physical OSD Keylock, Energy Estimator, Diagnostic Scanner, Calibration Patterns, and Factory Reset.
-- **Hotkeys Customizer**: Add and rebind any hotkey directly inside the UI.
+- **Left Vector Icon Rail**: Crisp custom-drawn vector icons for `Display`, `Gaming`, `Color`, `Auto`, and `Tools`, plus a bottom utility dock (`Theme`, `30 FPS / Max Hz`, `⏻ Off`).
+- **Display Tab**: Live Vector Monitor Hero Card, Control Center pill sliders (Brightness, Contrast, Volume + Mute), 8 Display Presets, Input Source switcher, and Quick Eye & Motion controls (Blue Light & OverDrive).
+- **Gaming & Esports**: OverDrive (`Extreme` / `Normal` / `Off`), Black Boost (0–10), AimPoint Crosshair with live reticle preview (`Dot` / `Cross` / `Triangle`), Refresh Rate (Hz / FPS) HUD, and Quick Game Presets.
+- **Color & Eye Shield**: Color Temperature (`Warm` / `Normal` / `Cool` / `BlueLight` / `User`), Blue Light Filter (Level 1–4), Gamma Curve (`1.8`–`2.6`) with live response graph, Color Space profiles, and RGB Gain with live balance bar.
+- **Auto Tab & Popups**: App Launch Auto-Mode Rules popup (browse executable or pick from running apps, set On Launch mode, On Exit restore, Brightness & Blue Light overrides), Global Hotkeys Customizer popup, Unified HDR Bridge, HDR Return Preset, and Low GPU Mode (30 FPS vs Native Hz).
+- **Tools Tab**: 9 Complementary Color Themes (with dual-tone swatches), UI Scale (`100%` / `115%` / `125%`), OSD Keylock, Display Sync, Diagnostics, Energy, Caps, EDID, Info, and Factory Reset.
 
 ### 2. Live System Tray Context Menu (`amctl tray`)
 Right-click the notification area icon for instant access to cascading hardware controls and dynamic shortcut accelerators:
@@ -124,6 +128,8 @@ Right-click the notification area icon for instant access to cascading hardware 
 | **🐧 Linux** | `x86_64` (amd64) | [**`amctl-linux-x86_64`**](https://github.com/sidhantjohnaind/acer-display-center/releases/latest/download/amctl-linux-x86_64) | Standalone Linux x86_64 CLI & IPC Server |
 | **🐧 Linux** | `aarch64` (ARM64) | [**`amctl-linux-arm64`**](https://github.com/sidhantjohnaind/acer-display-center/releases/latest/download/amctl-linux-arm64) | ARM64 Linux, Raspberry Pi 4/5, SBCs |
 | **🐧 Linux** | `riscv64gc` (RISC-V 64) | [**`amctl-linux-riscv64`**](https://github.com/sidhantjohnaind/acer-display-center/releases/latest/download/amctl-linux-riscv64) | RISC-V 64-bit Linux boards & emulators |
+| **🍎 macOS** | `aarch64` (Apple Silicon) | [**`amctl-macos-arm64`**](https://github.com/sidhantjohnaind/acer-display-center/releases/latest/download/amctl-macos-arm64) \| [**`acer_display_center-macos-arm64`**](https://github.com/sidhantjohnaind/acer-display-center/releases/latest/download/acer_display_center-macos-arm64) | M1/M2/M3/M4 Macs (uses `m1ddc`: `brew install m1ddc`) |
+| **🍎 macOS** | `x86_64` (Intel) | [**`amctl-macos-x86_64`**](https://github.com/sidhantjohnaind/acer-display-center/releases/latest/download/amctl-macos-x86_64) \| [**`acer_display_center-macos-x86_64`**](https://github.com/sidhantjohnaind/acer-display-center/releases/latest/download/acer_display_center-macos-x86_64) | Intel Macs (uses `ddcctl`: `brew install ddcctl`) |
 
 ---
 
