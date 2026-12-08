@@ -1819,7 +1819,7 @@ impl eframe::App for AcerQuickSettingsApp {
                             });
                     } else {
                         // Pro Studio Left Icon Rail + Main Dashboard Canvas
-                        let body_h = (ui.available_height() - 32.0).max(200.0);
+                        let body_h = (ui.available_height() - 42.0).max(200.0);
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
 
@@ -1832,7 +1832,7 @@ impl eframe::App for AcerQuickSettingsApp {
                                 .inner_margin(Margin::symmetric(4.0, 6.0))
                                 .show(ui, |ui| {
                                     ui.set_width(rail_w - 8.0);
-                                    ui.set_min_height(body_h - 12.0);
+                                    ui.set_height(body_h - 12.0);
                                     ui.vertical_centered(|ui| {
                                         let rail_items = [
                                             (Tab::Display, VectorIcon::Sun, "Display", theme.primary()),
@@ -1894,7 +1894,7 @@ impl eframe::App for AcerQuickSettingsApp {
                                                 self.selected_tab = tab;
                                             }
                                             if idx < 4 {
-                                                ui.add_space(6.0);
+                                                ui.add_space(4.0);
                                             }
                                         }
 
@@ -3711,19 +3711,6 @@ impl AcerQuickSettingsApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add(
-                        egui::Button::new(egui::RichText::new("✕ Back").size(10.0).color(Color32::WHITE))
-                            .fill(Color32::from_rgb(38, 44, 60))
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(58, 68, 92)))
-                            .rounding(Rounding::same(4.0))
-                            .min_size(Vec2::new(42.0, 22.0)),
-                    )
-                    .clicked()
-                {
-                    self.editing_hotkeys = false;
-                }
-
-                if ui
-                    .add(
                         egui::Button::new(
                             egui::RichText::new("💾 Save & Apply")
                                 .size(10.0)
@@ -4006,15 +3993,106 @@ impl AcerQuickSettingsApp {
         }
     }
 
+    fn render_popup_title_bar(ctx: &egui::Context, ui: &mut egui::Ui, title: &str, accent: Color32) -> bool {
+        let mut close_clicked = false;
+        let mut interacting_with_btn = false;
+        let header_rect = ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), egui::Sense::hover());
+            ui.painter().circle_filled(dot_rect.center(), 3.5, accent);
+            ui.add_space(2.0);
+            ui.label(egui::RichText::new(title).strong().size(11.0).color(Color32::WHITE));
+            ui.label(egui::RichText::new("·").size(10.5).color(Color32::from_rgb(70, 75, 90)));
+            ui.label(
+                egui::RichText::new("ACER DISPLAY CENTER")
+                    .size(10.0)
+                    .color(Color32::from_rgb(130, 142, 165)),
+            );
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+
+                // Custom Close [ × ] button
+                let (close_rect, close_resp) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), egui::Sense::click());
+                let is_close_hov = close_resp.hovered();
+                let close_bg = if is_close_hov { Color32::from_rgb(220, 38, 38) } else { Color32::from_rgb(22, 25, 34) };
+                let close_stroke = if is_close_hov {
+                    Stroke::new(1.0, Color32::from_rgb(239, 68, 68))
+                } else {
+                    Stroke::new(1.0, Color32::from_rgb(38, 44, 58))
+                };
+                let close_color = if is_close_hov { Color32::WHITE } else { Color32::from_rgb(148, 163, 184) };
+                ui.painter().rect_filled(close_rect, Rounding::same(4.0), close_bg);
+                ui.painter().rect_stroke(close_rect, Rounding::same(4.0), close_stroke);
+                let pad = 6.5;
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(close_rect.left() + pad, close_rect.top() + pad),
+                        Pos2::new(close_rect.right() - pad, close_rect.bottom() - pad),
+                    ],
+                    Stroke::new(1.4, close_color),
+                );
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(close_rect.left() + pad, close_rect.bottom() - pad),
+                        Pos2::new(close_rect.right() - pad, close_rect.top() + pad),
+                    ],
+                    Stroke::new(1.4, close_color),
+                );
+                if close_resp.is_pointer_button_down_on() || is_close_hov {
+                    interacting_with_btn = true;
+                }
+                if close_resp.clicked() {
+                    close_clicked = true;
+                }
+
+                // Custom Minimize [ — ] button
+                let (min_rect, min_resp) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), egui::Sense::click());
+                let is_min_hov = min_resp.hovered();
+                let min_bg = if is_min_hov { Color32::from_rgb(34, 40, 56) } else { Color32::from_rgb(22, 25, 34) };
+                let min_stroke = if is_min_hov {
+                    Stroke::new(1.0, accent)
+                } else {
+                    Stroke::new(1.0, Color32::from_rgb(38, 44, 58))
+                };
+                let min_color = if is_min_hov { Color32::WHITE } else { Color32::from_rgb(148, 163, 184) };
+                ui.painter().rect_filled(min_rect, Rounding::same(4.0), min_bg);
+                ui.painter().rect_stroke(min_rect, Rounding::same(4.0), min_stroke);
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(min_rect.left() + 6.0, min_rect.center().y),
+                        Pos2::new(min_rect.right() - 6.0, min_rect.center().y),
+                    ],
+                    Stroke::new(1.4, min_color),
+                );
+                if min_resp.is_pointer_button_down_on() || is_min_hov {
+                    interacting_with_btn = true;
+                }
+                if min_resp.clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+            });
+        }).response.rect;
+
+        if !interacting_with_btn && ui.rect_contains_pointer(header_rect) && ui.input(|i| i.pointer.primary_down()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(6.0);
+        close_clicked
+    }
+
     fn render_app_rules_popup(&mut self, ctx: &egui::Context, accent: Color32) {
         let popup_w = 640.0;
-        let popup_h = 500.0;
+        let popup_h = 520.0;
 
         let mut builder = egui::ViewportBuilder::default()
             .with_inner_size([popup_w, popup_h])
             .with_min_inner_size([560.0, 440.0])
             .with_title("App Auto-Mode Rules — Acer Display Center")
-            .with_decorations(true)
+            .with_decorations(false)
             .with_resizable(true)
             .with_always_on_top()
             .with_active(true);
@@ -4044,39 +4122,33 @@ impl AcerQuickSettingsApp {
                 .frame(
                     egui::Frame::none()
                         .fill(self.theme.canvas_bg())
-                        .inner_margin(Margin::same(16.0)),
+                        .stroke(Stroke::new(1.0_f32, self.theme.surface_border()))
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(Margin::symmetric(14.0, 12.0)),
                 )
                 .show(vctx, |ui| {
+                    if Self::render_popup_title_bar(vctx, ui, "APP AUTO-MODE RULES", accent) {
+                        self.show_app_rules_window = false;
+                        return;
+                    }
+
                     // Header
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.label(
                                 egui::RichText::new("🎯 App Launch Auto-Mode Rules")
                                     .strong()
-                                    .size(17.0)
+                                    .size(16.0)
                                     .color(Color32::WHITE),
                             );
                             ui.label(
                                 egui::RichText::new("Automatically switch Display Mode when selected executables launch")
-                                    .size(12.5)
+                                    .size(12.0)
                                     .color(Color32::from_rgb(165, 178, 198)),
                             );
                         });
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(egui::RichText::new("✕ Close").size(12.5).color(Color32::WHITE))
-                                        .fill(Color32::from_rgb(38, 44, 60))
-                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(58, 68, 92)))
-                                        .rounding(Rounding::same(5.0))
-                                        .min_size(Vec2::new(76.0, 28.0)),
-                                )
-                                .clicked()
-                            {
-                                self.show_app_rules_window = false;
-                            }
-
                             let (en_txt, en_bg, en_stroke, en_col) = if self.app_rules_config.enabled {
                                 (
                                     "● Watcher Active",
@@ -4615,13 +4687,13 @@ impl AcerQuickSettingsApp {
 
     fn render_hotkeys_popup(&mut self, ctx: &egui::Context, accent: Color32) {
         let popup_w = 640.0;
-        let popup_h = 600.0;
+        let popup_h = 620.0;
 
         let mut builder = egui::ViewportBuilder::default()
             .with_inner_size([popup_w, popup_h])
             .with_min_inner_size([560.0, 440.0])
             .with_title("Hotkeys Customizer — Acer Display Center")
-            .with_decorations(true)
+            .with_decorations(false)
             .with_resizable(true)
             .with_always_on_top()
             .with_active(true);
@@ -4648,9 +4720,15 @@ impl AcerQuickSettingsApp {
                 .frame(
                     egui::Frame::none()
                         .fill(self.theme.canvas_bg())
-                        .inner_margin(Margin::same(16.0)),
+                        .stroke(Stroke::new(1.0_f32, self.theme.surface_border()))
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(Margin::symmetric(14.0, 12.0)),
                 )
                 .show(vctx, |ui| {
+                    if Self::render_popup_title_bar(vctx, ui, "HOTKEYS CUSTOMIZER", accent) {
+                        self.editing_hotkeys = false;
+                        return;
+                    }
                     self.render_hotkey_editor(ui, accent);
                 });
         });
@@ -4872,16 +4950,17 @@ impl eframe::App for AcerReportApp {
                 egui::Frame::none()
                     .fill(Color32::from_rgb(11, 13, 18))
                     .stroke(Stroke::new(1.0_f32, Color32::from_rgb(32, 36, 48)))
-                    .rounding(Rounding::same(8.0))
+                    .rounding(Rounding::same(10.0))
                     .inner_margin(Margin::symmetric(14.0, 12.0)),
             )
             .show(ctx, |ui| {
-                // Top Header Bar
-                ui.horizontal(|ui| {
-                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), egui::Sense::hover());
-                    ui.painter().circle_filled(dot_rect.center(), 4.0, accent);
-                    ui.add_space(2.0);
+                if AcerQuickSettingsApp::render_popup_title_bar(ctx, ui, &self.title.to_uppercase(), accent) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
 
+                // Top Action Bar
+                ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(&self.title)
                             .strong()
@@ -4890,18 +4969,6 @@ impl eframe::App for AcerReportApp {
                     );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(egui::RichText::new("✕ Close").size(10.5).color(Color32::WHITE))
-                                    .fill(Color32::from_rgb(34, 40, 56))
-                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(48, 56, 76)))
-                                    .rounding(Rounding::same(4.0))
-                                    .min_size(Vec2::new(55.0, 24.0)),
-                            )
-                            .clicked()
-                        {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
 
                         let copy_label = if self.copied { "✔ Copied!" } else { "📋 Copy" };
                         let copy_color = if self.copied { Color32::from_rgb(16, 185, 129) } else { Color32::WHITE };
@@ -5001,7 +5068,7 @@ pub fn run_report_gui(title: String, content: String) -> Result<(), String> {
         .with_inner_size([width, height])
         .with_min_inner_size([400.0, 300.0])
         .with_title(&title)
-        .with_decorations(true)
+        .with_decorations(false)
         .with_resizable(true)
         .with_always_on_top()
         .with_active(true);

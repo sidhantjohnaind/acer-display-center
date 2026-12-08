@@ -931,10 +931,10 @@ mod platform {
         }
 
         pub fn update_capabilities(&mut self) -> Result<(), String> {
-            let mut codes = Vec::new();
+            let mut codes = std::collections::BTreeSet::new();
             for code in [0x10u8, 0x12, 0x60, 0x62, 0x8D, 0xD6, 0xE2, 0xE5, 0xEA] {
                 if self.get_vcp(code).is_ok() {
-                    codes.push(code);
+                    codes.insert(code);
                 }
             }
             self.capabilities.raw_capabilities = format!(
@@ -943,24 +943,34 @@ mod platform {
             );
             self.capabilities.vcp_codes = codes;
             let has_d6 = self.get_vcp(0xD6).is_ok();
+            let has_e0_keylock = self.supports_banked(0xE0, 0x00);
+            let has_e0_powerkey = self.supports_banked(0xE0, 0x01);
+            let has_e0_indicator = self.supports_banked(0xE0, 0x02);
+            let has_e0_refresh = self.supports_banked(0xE0, 0x03);
+            let has_e0_od = self.supports_banked(0xE0, 0x04);
+            let has_e0_aim = self.supports_banked(0xE0, 0x05);
+            let has_e7_bluelight = self.supports_banked(0xE7, 0x00);
+            let has_e7_gamma = self.supports_banked(0xE7, 0x01);
+            let has_e7_colortemp = self.supports_banked(0xE7, 0x02);
             let has_e2 = self.get_vcp(0xE2).is_ok();
+            let has_e9 = self.supports_banked(0xE9, 0x00);
             let has_e5 = self.get_vcp(0xE5).is_ok();
-            let has_od = self.supports_banked(0xE0, 0x04);
-            let has_bl = self.supports_banked(0xE7, 0x00);
-            let has_gamma = self.supports_banked(0xE7, 0x01);
-            let has_ct = self.supports_banked(0xE7, 0x02);
-            let has_cs = self.supports_banked(0xE9, 0x00);
             let _ = parse_vcp_codes("");
             apply_feature_flags(
                 &mut self.capabilities,
                 has_d6,
+                has_e0_keylock,
+                has_e0_powerkey,
+                has_e0_indicator,
+                has_e0_refresh,
+                has_e0_od,
+                has_e0_aim,
+                has_e7_bluelight,
+                has_e7_gamma,
+                has_e7_colortemp,
                 has_e2,
+                has_e9,
                 has_e5,
-                has_od,
-                has_bl,
-                has_gamma,
-                has_ct,
-                has_cs,
             );
             Ok(())
         }
@@ -1044,6 +1054,30 @@ mod platform {
 
         pub fn monitors_mut(&mut self) -> &mut [Monitor] {
             &mut self.monitors
+        }
+
+        pub fn pick_mut_by_specifier(&mut self, spec: Option<&str>) -> Result<&mut Monitor, String> {
+            let Some(spec) = spec else {
+                return self.pick_mut(Some(0));
+            };
+
+            if let Ok(idx) = spec.parse::<usize>() {
+                return self.pick_mut(Some(idx));
+            }
+
+            let spec_lower = spec.to_lowercase();
+            let matches: Vec<usize> = self.monitors
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.description.to_lowercase().contains(&spec_lower))
+                .map(|(i, _)| i)
+                .collect();
+
+            if matches.is_empty() {
+                Err(format!("No monitor description matching '{spec}'. Use 'acer_monitor_cli list' to see available monitors."))
+            } else {
+                Ok(&mut self.monitors[matches[0]])
+            }
         }
     }
 }
