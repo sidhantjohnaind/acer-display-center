@@ -728,13 +728,17 @@ mod platform {
                         return Err(format!("GetPhysicalMonitorsFromHMONITOR failed: {}", last_error()));
                     }
                     for p in &phys {
-                        let generic_desc = wide_to_string(&p.szPhysicalMonitorDescription);
-                        let real_name = get_real_monitor_name(hmonitor, &generic_desc);
-                        monitors.push(Monitor {
+                        let mut mon = Monitor {
                             hphysical: p.hPhysicalMonitor,
-                            description: real_name,
+                            description: String::new(),
                             capabilities: MonitorCapabilities::default(),
-                        });
+                        };
+                        let usable = mon.get_vcp(0x10).is_ok() || mon.get_vcp(0xDF).is_ok();
+                        if usable {
+                            let generic_desc = wide_to_string(&p.szPhysicalMonitorDescription);
+                            mon.description = get_real_monitor_name(hmonitor, &generic_desc);
+                            monitors.push(mon);
+                        }
                     }
                     handle_groups.push(phys);
                 }
@@ -820,11 +824,237 @@ mod platform {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::{apply_feature_flags, parse_vcp_codes, MonitorCapabilities};
+    use std::process::Command;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MacBackend {
+        M1ddc,
+        Ddcctl,
+    }
+
+    pub struct Monitor {
+        pub description: String,
+        pub capabilities: MonitorCapabilities,
+        display_idx: usize,
+        backend: MacBackend,
+    }
+
+    pub struct MonitorSet {
+        monitors: Vec<Monitor>,
+    }
+
+    fn has_cmd(name: &str) -> bool {
+        Command::new("which")
+            .arg(name)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    impl Monitor {
+        pub fn set_vcp(&mut self, code: u8, value: u32) -> Result<(), String> {
+            match self.backend {
+                MacBackend::M1ddc => {
+                    let out = Command::new("m1ddc")
+                        .args(["display", &(self.display_idx + 1).to_string(), "set", &format!("0x{code:02X}"), &value.to_string()])
+                        .output()
+                        .map_err(|e| format!("Failed to run m1ddc: {e}"))?;
+                    if out.status.success() {
+                        Ok(())
+                    } else {
+                        Err(format!("m1ddc set 0x{code:02X} failed: {}", String::from_utf8_lossy(&out.stderr).trim()))
+                    }
+                }
+                MacBackend::Ddcctl => {
+                    let out = Command::new("ddcctl")
+                        .args(["-d", &(self.display_idx + 1).to_string(), "-W", &format!("0x{code:02X}"), &value.to_string()])
+                        .output()
+                        .map_err(|e| format!("Failed to run ddcctl: {e}"))?;
+                    if out.status.success() {
+                        Ok(())
+                    } else {
+                        Err(format!("ddcctl set 0x{code:02X} failed: {}", String::from_utf8_lossy(&out.stderr).trim()))
+                    }
+                }
+            }
+        }
+
+        pub fn get_vcp(&mut self, code: u8) -> Result<(u32, u32), String> {
+            match self.backend {
+                MacBackend::M1ddc => {
+                    let out = Command::new("m1ddc")
+                        .args(["display", &(self.display_idx + 1).to_string(), "get", &format!("0x{code:02X}")])
+                        .output()
+                        .map_err(|e| format!("Failed to run m1ddc: {e}"))?;
+                    if !out.status.success() {
+                        return Err(format!("m1ddc get 0x{code:02X} failed"));
+                    }
+                    let txt = String::from_utf8_lossy(&out.stdout);
+                    let cur = txt
+                        .split_whitespace()
+                        .filter_map(|w| w.parse::<u32>().ok())
+                        .next()
+                        .ok_or_else(|| format!("Unexpected m1ddc output: {}", txt.trim()))?;
+                    Ok((cur, 100))
+                }
+                MacBackend::Ddcctl => {
+                    let out = Command::new("ddcctl")
+                        .args(["-d", &(self.display_idx + 1).to_string(), "-R", &format!("0x{code:02X}")])
+                        .output()
+                        .map_err(|e| format!("Failed to run ddcctl: {e}"))?;
+                    if !out.status.success() {
+                        return Err(format!("ddcctl get 0x{code:02X} failed"));
+                    }
+                    let txt = String::from_utf8_lossy(&out.stdout);
+                    let cur = txt
+                        .split(|c: char| !c.is_ascii_digit())
+                        .filter(|s| !s.is_empty())
+                        .filter_map(|s| s.parse::<u32>().ok())
+                        .last()
+                        .ok_or_else(|| format!("Unexpected ddcctl output: {}", txt.trim()))?;
+                    Ok((cur, 100))
+                }
+            }
+        }
+
+        pub fn supports_banked(&mut self, bank: u8, selector: u32) -> bool {
+            let data = match bank {
+                0xE0 => 0xE1,
+                0xE7 => 0xE8,
+                0xE9 => 0xEA,
+                _ => return false,
+            };
+            self.set_vcp(bank, selector).is_ok() && self.get_vcp(data).is_ok()
+        }
+
+        pub fn update_capabilities(&mut self) -> Result<(), String> {
+            let mut codes = Vec::new();
+            for code in [0x10u8, 0x12, 0x60, 0x62, 0x8D, 0xD6, 0xE2, 0xE5, 0xEA] {
+                if self.get_vcp(code).is_ok() {
+                    codes.push(code);
+                }
+            }
+            self.capabilities.raw_capabilities = format!(
+                "vcp({})",
+                codes.iter().map(|c| format!("{c:02X}")).collect::<Vec<_>>().join(" ")
+            );
+            self.capabilities.vcp_codes = codes;
+            let has_d6 = self.get_vcp(0xD6).is_ok();
+            let has_e2 = self.get_vcp(0xE2).is_ok();
+            let has_e5 = self.get_vcp(0xE5).is_ok();
+            let has_od = self.supports_banked(0xE0, 0x04);
+            let has_bl = self.supports_banked(0xE7, 0x00);
+            let has_gamma = self.supports_banked(0xE7, 0x01);
+            let has_ct = self.supports_banked(0xE7, 0x02);
+            let has_cs = self.supports_banked(0xE9, 0x00);
+            let _ = parse_vcp_codes("");
+            apply_feature_flags(
+                &mut self.capabilities,
+                has_d6,
+                has_e2,
+                has_e5,
+                has_od,
+                has_bl,
+                has_gamma,
+                has_ct,
+                has_cs,
+            );
+            Ok(())
+        }
+    }
+
+    impl MonitorSet {
+        pub fn enumerate() -> Result<Self, String> {
+            let backend = if has_cmd("m1ddc") {
+                MacBackend::M1ddc
+            } else if has_cmd("ddcctl") {
+                MacBackend::Ddcctl
+            } else {
+                return Err("macOS DDC/CI requires 'm1ddc' (Apple Silicon: brew install m1ddc) or 'ddcctl' (Intel: brew install ddcctl)".to_string());
+            };
+
+            let mut monitors = Vec::new();
+            if backend == MacBackend::M1ddc {
+                if let Ok(out) = Command::new("m1ddc").args(["display", "list"]).output() {
+                    let txt = String::from_utf8_lossy(&out.stdout);
+                    for (idx, line) in txt.lines().enumerate() {
+                        let name = line.trim();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let mut mon = Monitor {
+                            description: name.to_string(),
+                            capabilities: MonitorCapabilities::default(),
+                            display_idx: idx,
+                            backend,
+                        };
+                        if mon.get_vcp(0x10).is_ok() || mon.get_vcp(0xDF).is_ok() {
+                            monitors.push(mon);
+                        }
+                    }
+                }
+            } else {
+                let mut mon = Monitor {
+                    description: "External Display".to_string(),
+                    capabilities: MonitorCapabilities::default(),
+                    display_idx: 0,
+                    backend,
+                };
+                if mon.get_vcp(0x10).is_ok() || mon.get_vcp(0xDF).is_ok() {
+                    monitors.push(mon);
+                }
+            }
+
+            if monitors.is_empty() {
+                Err("No DDC/CI monitors found on macOS".to_string())
+            } else {
+                Ok(Self { monitors })
+            }
+        }
+
+        pub fn print_list(&self) {
+            for (i, m) in self.monitors.iter().enumerate() {
+                println!("[{i}] {}", m.description);
+            }
+        }
+
+        pub fn print_list_json(&self) {
+            let items: Vec<String> = self
+                .monitors
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    let desc_escaped = m.description.replace('"', "\\\"");
+                    format!("  {{\"index\": {i}, \"description\": \"{desc_escaped}\"}}")
+                })
+                .collect();
+            println!("[\n{}\n]", items.join(",\n"));
+        }
+
+        pub fn pick_mut(&mut self, idx: Option<usize>) -> Result<&mut Monitor, String> {
+            let idx = idx.unwrap_or(0);
+            let len = self.monitors.len();
+            self.monitors
+                .get_mut(idx)
+                .ok_or_else(|| format!("Monitor index {idx} out of range (0..{})", len.saturating_sub(1)))
+        }
+
+        pub fn monitors_mut(&mut self) -> &mut [Monitor] {
+            &mut self.monitors
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
+pub use platform::{Monitor, MonitorSet};
+#[cfg(target_os = "macos")]
 pub use platform::{Monitor, MonitorSet};
 #[cfg(windows)]
 pub use platform::{Monitor, MonitorSet};
 
-#[cfg(not(any(target_os = "linux", windows)))]
-compile_error!("This project currently supports only Linux and Windows");
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+compile_error!("This project currently supports only Linux, macOS, and Windows");
 

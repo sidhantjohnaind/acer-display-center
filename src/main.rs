@@ -1,4 +1,5 @@
 mod acer;
+mod app_rules;
 mod cli;
 mod ddc;
 mod edid;

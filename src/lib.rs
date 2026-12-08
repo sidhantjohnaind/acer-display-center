@@ -1,4 +1,5 @@
 pub mod acer;
+pub mod app_rules;
 pub mod cli;
 pub mod ddc;
 pub mod edid;
