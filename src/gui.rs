@@ -748,10 +748,14 @@ pub struct AcerQuickSettingsApp {
     pub app_rule_brightness_input: Option<u32>,
     pub app_rule_bluelight_input: Option<u32>,
     pub app_rule_running_apps: Vec<crate::app_rules::RunningAppInfo>,
+    pub app_rule_running_filter: String,
+    pub loading_running_apps: bool,
     pub show_running_apps_picker: bool,
     pub browsing_exe: bool,
     tx_browse_exe: Sender<Option<String>>,
     rx_browse_exe: Receiver<Option<String>>,
+    tx_running_apps: Sender<Vec<crate::app_rules::RunningAppInfo>>,
+    rx_running_apps: Receiver<Vec<crate::app_rules::RunningAppInfo>>,
 
     // UI Scale, Multi-Monitor & Active App Rule
     pub ui_scale: f32,
@@ -1461,6 +1465,7 @@ impl AcerQuickSettingsApp {
         let (tx_report, rx_report) = channel::<(String, String)>();
         let (tx_update, rx_update) = channel::<UpdateCheckState>();
         let (tx_browse_exe, rx_browse_exe) = channel::<Option<String>>();
+        let (tx_running_apps, rx_running_apps) = channel::<Vec<crate::app_rules::RunningAppInfo>>();
 
         let is_hdr = crate::hdr::get_os_hdr();
         let base_pixels_per_point = _cc.egui_ctx.pixels_per_point();
@@ -1648,10 +1653,14 @@ impl AcerQuickSettingsApp {
             app_rule_brightness_input: None,
             app_rule_bluelight_input: None,
             app_rule_running_apps: Vec::new(),
+            app_rule_running_filter: String::new(),
+            loading_running_apps: false,
             show_running_apps_picker: false,
             browsing_exe: false,
             tx_browse_exe,
             rx_browse_exe,
+            tx_running_apps,
+            rx_running_apps,
             ui_scale: settings.ui_scale.clamp(0.9, 1.4),
             base_pixels_per_point,
             available_monitors,
@@ -1758,6 +1767,18 @@ impl AcerQuickSettingsApp {
             Some(self.selected_monitor_idx)
         };
         let _ = self.tx_cmd.send((vec!["refresh_state".into()], Some(id), target_mon));
+    }
+
+    fn refresh_running_apps_async(&mut self) {
+        if self.loading_running_apps {
+            return;
+        }
+        self.loading_running_apps = true;
+        let tx = self.tx_running_apps.clone();
+        std::thread::spawn(move || {
+            let apps = crate::app_rules::list_visible_running_apps();
+            let _ = tx.send(apps);
+        });
     }
 
     fn start_update_check(&mut self) {
@@ -1963,6 +1984,11 @@ impl eframe::App for AcerQuickSettingsApp {
                     self.app_rule_exe_input = path;
                 }
             }
+        }
+
+        while let Ok(apps) = self.rx_running_apps.try_recv() {
+            self.loading_running_apps = false;
+            self.app_rule_running_apps = apps;
         }
 
         if now.duration_since(self.last_active_rule_check) >= Duration::from_millis(1500) {
@@ -3545,7 +3571,7 @@ impl AcerQuickSettingsApp {
                         .rounding(Rounding::same(4.0))
                         .min_size(Vec2::new(72.0, 18.0)),
                 ).on_hover_text("Open App Auto-Mode Rules popup window").clicked() {
-                    self.app_rule_running_apps = crate::app_rules::list_visible_running_apps();
+                    self.refresh_running_apps_async();
                     self.show_app_rules_window = true;
                 }
             });
@@ -3737,7 +3763,7 @@ impl AcerQuickSettingsApp {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             if Self::render_card_button(ui, egui::Id::new("disp_rules_btn"), "🎯 App Rules", self.show_app_rules_window, Vec2::new(tri_w, 26.0), accent).clicked() {
-                self.app_rule_running_apps = crate::app_rules::list_visible_running_apps();
+                self.refresh_running_apps_async();
                 self.show_app_rules_window = true;
             }
             if Self::render_card_button(ui, egui::Id::new("disp_unlock_btn"), "🔓 Unlock OSD", false, Vec2::new(tri_w, 26.0), self.theme.secondary()).clicked() {
@@ -4195,7 +4221,7 @@ impl AcerQuickSettingsApp {
                 .rounding(Rounding::same(4.0)),
         );
         if app_rules_btn.clicked() {
-            self.app_rule_running_apps = crate::app_rules::list_visible_running_apps();
+            self.refresh_running_apps_async();
             self.show_app_rules_window = true;
         }
 
@@ -4817,7 +4843,11 @@ impl AcerQuickSettingsApp {
             });
         }).response.rect;
 
-        if !interacting_with_btn && ui.rect_contains_pointer(header_rect) && ui.input(|i| i.pointer.primary_down()) {
+        if !interacting_with_btn
+            && !ctx.is_using_pointer()
+            && ui.rect_contains_pointer(header_rect)
+            && ui.input(|i| i.pointer.primary_down() && i.pointer.delta().length_sq() > 2.0)
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
 
@@ -4827,13 +4857,125 @@ impl AcerQuickSettingsApp {
         close_clicked
     }
 
+    fn paint_target_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
+        painter.circle_stroke(center, 6.5, Stroke::new(1.3, color));
+        painter.circle_stroke(center, 3.0, Stroke::new(1.2, color));
+        painter.circle_filled(center, 1.3, color);
+    }
+
+    fn paint_folder_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
+        let s = Stroke::new(1.25, color);
+        let top = center.y - 4.0;
+        let bot = center.y + 4.5;
+        let left = center.x - 5.5;
+        let right = center.x + 5.5;
+        painter.line_segment([Pos2::new(left, bot), Pos2::new(left, top)], s);
+        painter.line_segment([Pos2::new(left, top), Pos2::new(left + 4.0, top)], s);
+        painter.line_segment([Pos2::new(left + 4.0, top), Pos2::new(left + 5.5, top + 1.8)], s);
+        painter.line_segment([Pos2::new(left + 5.5, top + 1.8), Pos2::new(right, top + 1.8)], s);
+        painter.line_segment([Pos2::new(right, top + 1.8), Pos2::new(right, bot)], s);
+        painter.line_segment([Pos2::new(right, bot), Pos2::new(left, bot)], s);
+    }
+
+    fn paint_monitor_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
+        let s = Stroke::new(1.25, color);
+        let rect = Rect::from_center_size(Pos2::new(center.x, center.y - 1.0), Vec2::new(11.0, 7.5));
+        painter.rect_stroke(rect, Rounding::same(1.5), s);
+        painter.line_segment([Pos2::new(center.x, rect.bottom()), Pos2::new(center.x, rect.bottom() + 2.5)], s);
+        painter.line_segment([Pos2::new(center.x - 3.0, rect.bottom() + 2.5), Pos2::new(center.x + 3.0, rect.bottom() + 2.5)], s);
+    }
+
+    fn paint_chevron(painter: &egui::Painter, center: Pos2, up: bool, color: Color32) {
+        let s = Stroke::new(1.4, color);
+        let dy = if up { -2.0 } else { 2.0 };
+        painter.line_segment([Pos2::new(center.x - 3.5, center.y - dy * 0.6), Pos2::new(center.x, center.y + dy * 0.8)], s);
+        painter.line_segment([Pos2::new(center.x + 3.5, center.y - dy * 0.6), Pos2::new(center.x, center.y + dy * 0.8)], s);
+    }
+
+    fn paint_plus_icon(painter: &egui::Painter, center: Pos2, half: f32, color: Color32) {
+        let s = Stroke::new(1.6, color);
+        painter.line_segment([Pos2::new(center.x - half, center.y), Pos2::new(center.x + half, center.y)], s);
+        painter.line_segment([Pos2::new(center.x, center.y - half), Pos2::new(center.x, center.y + half)], s);
+    }
+
+    fn paint_list_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
+        let s = Stroke::new(1.4, color);
+        for dy in [-3.5_f32, 0.0, 3.5] {
+            painter.circle_filled(Pos2::new(center.x - 4.5, center.y + dy), 1.0, color);
+            painter.line_segment([Pos2::new(center.x - 1.5, center.y + dy), Pos2::new(center.x + 5.0, center.y + dy)], s);
+        }
+    }
+
+    fn paint_sun_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
+        painter.circle_stroke(center, 2.5, Stroke::new(1.2, color));
+        let s = Stroke::new(1.1, color);
+        for i in 0..8 {
+            let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+            let p1 = center + Vec2::new(a.cos() * 4.0, a.sin() * 4.0);
+            let p2 = center + Vec2::new(a.cos() * 5.6, a.sin() * 5.6);
+            painter.line_segment([p1, p2], s);
+        }
+    }
+
+    fn paint_shield_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
+        let s = Stroke::new(1.2, color);
+        let pts = [
+            Pos2::new(center.x, center.y - 5.2),
+            Pos2::new(center.x + 4.5, center.y - 3.4),
+            Pos2::new(center.x + 3.8, center.y + 1.4),
+            Pos2::new(center.x, center.y + 5.2),
+            Pos2::new(center.x - 3.8, center.y + 1.4),
+            Pos2::new(center.x - 4.5, center.y - 3.4),
+        ];
+        for w in 0..pts.len() {
+            painter.line_segment([pts[w], pts[(w + 1) % pts.len()]], s);
+        }
+    }
+
+    fn paint_refresh_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
+        let r = 4.5;
+        let s = Stroke::new(1.3, color);
+        let segs = 12;
+        for i in 0..segs {
+            let a0 = -0.3 + (i as f32 / segs as f32) * (std::f32::consts::TAU * 0.78);
+            let a1 = -0.3 + ((i + 1) as f32 / segs as f32) * (std::f32::consts::TAU * 0.78);
+            painter.line_segment(
+                [center + Vec2::new(a0.cos() * r, a0.sin() * r), center + Vec2::new(a1.cos() * r, a1.sin() * r)],
+                s,
+            );
+        }
+        let tip = center + Vec2::new((-0.3_f32).cos() * r, (-0.3_f32).sin() * r);
+        painter.line_segment([tip, tip + Vec2::new(-3.2, -0.8)], s);
+        painter.line_segment([tip, tip + Vec2::new(-0.2, -3.2)], s);
+    }
+
+    fn paint_play_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
+        let pts = vec![
+            Pos2::new(center.x - 3.2, center.y - 4.4),
+            Pos2::new(center.x + 4.4, center.y),
+            Pos2::new(center.x - 3.2, center.y + 4.4),
+        ];
+        painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+    }
+
+    fn paint_trash_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
+        let s = Stroke::new(1.25, color);
+        painter.line_segment([Pos2::new(center.x - 5.0, center.y - 3.2), Pos2::new(center.x + 5.0, center.y - 3.2)], s);
+        painter.line_segment([Pos2::new(center.x - 2.0, center.y - 5.0), Pos2::new(center.x + 2.0, center.y - 5.0)], s);
+        painter.line_segment([Pos2::new(center.x - 3.8, center.y - 3.2), Pos2::new(center.x - 3.2, center.y + 5.0)], s);
+        painter.line_segment([Pos2::new(center.x + 3.8, center.y - 3.2), Pos2::new(center.x + 3.2, center.y + 5.0)], s);
+        painter.line_segment([Pos2::new(center.x - 3.2, center.y + 5.0), Pos2::new(center.x + 3.2, center.y + 5.0)], s);
+        painter.line_segment([Pos2::new(center.x - 1.2, center.y - 1.2), Pos2::new(center.x - 1.0, center.y + 3.2)], Stroke::new(1.0, color));
+        painter.line_segment([Pos2::new(center.x + 1.2, center.y - 1.2), Pos2::new(center.x + 1.0, center.y + 3.2)], Stroke::new(1.0, color));
+    }
+
     fn render_app_rules_popup(&mut self, ctx: &egui::Context, accent: Color32) {
-        let popup_w = 640.0;
-        let popup_h = 520.0;
+        let popup_w = 660.0;
+        let popup_h = 540.0;
 
         let mut builder = egui::ViewportBuilder::default()
             .with_inner_size([popup_w, popup_h])
-            .with_min_inner_size([560.0, 440.0])
+            .with_min_inner_size([600.0, 450.0])
             .with_title("App Auto-Mode Rules — Acer Display Center")
             .with_decorations(false)
             .with_resizable(true)
@@ -4849,14 +4991,47 @@ impl AcerQuickSettingsApp {
         ctx.show_viewport_immediate(viewport_id, builder, |vctx, _class| {
             if vctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
                 self.show_app_rules_window = false;
+                self.browsing_exe = false;
                 return;
             }
 
+            // Apply cohesive dark studio visuals (prevents harsh gray default ComboBoxes & pure-black TextEdit)
+            let mut visuals = egui::Visuals::dark();
+            visuals.panel_fill = self.theme.canvas_bg();
+            visuals.window_fill = Color32::from_rgb(16, 20, 28);
+            visuals.extreme_bg_color = Color32::from_rgb(12, 15, 22);
+            visuals.override_text_color = Some(self.theme.text_primary());
+            visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 65);
+            visuals.selection.stroke = Stroke::new(1.0_f32, accent);
+
+            visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(18, 22, 30);
+            visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(36, 44, 58));
+            visuals.widgets.noninteractive.rounding = Rounding::same(5.0);
+
+            visuals.widgets.inactive.bg_fill = Color32::from_rgb(20, 25, 35);
+            visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(20, 25, 35);
+            visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(42, 52, 70));
+            visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(215, 225, 240));
+            visuals.widgets.inactive.rounding = Rounding::same(5.0);
+
+            visuals.widgets.hovered.bg_fill = Color32::from_rgb(26, 33, 46);
+            visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(26, 33, 46);
+            visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, accent);
+            visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+            visuals.widgets.hovered.rounding = Rounding::same(5.0);
+
+            visuals.widgets.active.bg_fill = Color32::from_rgb(30, 38, 54);
+            visuals.widgets.active.weak_bg_fill = Color32::from_rgb(30, 38, 54);
+            visuals.widgets.active.bg_stroke = Stroke::new(1.2_f32, accent);
+            visuals.widgets.active.rounding = Rounding::same(5.0);
+            vctx.set_visuals(visuals);
+
             vctx.style_mut(|style| {
-                style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(13.5));
-                style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(13.0));
-                style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
-                style.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::monospace(13.0));
+                style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(13.0));
+                style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(12.5));
+                style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(11.5));
+                style.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::monospace(12.5));
+                style.spacing.button_padding = Vec2::new(8.0, 4.0);
             });
 
             let mut changed = false;
@@ -4867,57 +5042,86 @@ impl AcerQuickSettingsApp {
                         .fill(self.theme.canvas_bg())
                         .stroke(Stroke::new(1.0_f32, self.theme.surface_border()))
                         .rounding(Rounding::same(10.0))
-                        .inner_margin(Margin::symmetric(14.0, 12.0)),
+                        .inner_margin(Margin::symmetric(16.0, 12.0)),
                 )
                 .show(vctx, |ui| {
                     if Self::render_popup_title_bar(vctx, ui, "APP AUTO-MODE RULES", accent) {
                         self.show_app_rules_window = false;
+                        self.browsing_exe = false;
                         return;
                     }
 
-                    // Header
+                    // Header row: painted target icon + title + Watcher Active/Paused toggle pill
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
-                            ui.label(
-                                egui::RichText::new("🎯 App Launch Auto-Mode Rules")
-                                    .strong()
-                                    .size(16.0)
-                                    .color(Color32::WHITE),
-                            );
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.horizontal(|ui| {
+                                let (ico_rect, _) = ui.allocate_exact_size(Vec2::new(16.0, 16.0), egui::Sense::hover());
+                                Self::paint_target_icon(ui.painter(), ico_rect.center(), accent);
+                                ui.label(
+                                    egui::RichText::new("App Launch Auto-Mode Rules")
+                                        .strong()
+                                        .size(16.0)
+                                        .color(Color32::WHITE),
+                                );
+                            });
                             ui.label(
                                 egui::RichText::new("Automatically switch Display Mode when selected executables launch")
-                                    .size(12.0)
-                                    .color(Color32::from_rgb(165, 178, 198)),
+                                    .size(11.8)
+                                    .color(Color32::from_rgb(152, 166, 188)),
                             );
                         });
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let (en_txt, en_bg, en_stroke, en_col) = if self.app_rules_config.enabled {
+                            let active = self.app_rules_config.enabled;
+                            let pill_size = Vec2::new(138.0, 30.0);
+                            let (pill_rect, pill_resp) = ui.allocate_exact_size(pill_size, egui::Sense::click());
+                            let hov = pill_resp.hovered();
+                            let (en_txt, en_bg, en_stroke, en_col) = if active {
                                 (
-                                    "● Watcher Active",
-                                    Color32::from_rgb(16, 60, 42),
-                                    Stroke::new(1.0_f32, Color32::from_rgb(34, 197, 94)),
+                                    "Watcher Active",
+                                    if hov { Color32::from_rgb(20, 74, 52) } else { Color32::from_rgb(14, 54, 38) },
+                                    Stroke::new(1.0_f32, if hov { Color32::from_rgb(74, 222, 128) } else { Color32::from_rgb(34, 197, 94) }),
                                     Color32::from_rgb(74, 222, 128),
                                 )
                             } else {
                                 (
-                                    "○ Watcher Paused",
-                                    Color32::from_rgb(30, 34, 44),
-                                    Stroke::new(1.0_f32, Color32::from_rgb(58, 68, 92)),
+                                    "Watcher Paused",
+                                    if hov { Color32::from_rgb(38, 44, 58) } else { Color32::from_rgb(26, 30, 40) },
+                                    Stroke::new(1.0_f32, if hov { Color32::from_rgb(148, 163, 184) } else { Color32::from_rgb(58, 68, 92) }),
                                     Color32::from_rgb(165, 178, 198),
                                 )
                             };
-                            if ui
-                                .add(
-                                    egui::Button::new(egui::RichText::new(en_txt).size(12.5).color(en_col).strong())
-                                        .fill(en_bg)
-                                        .stroke(en_stroke)
-                                        .rounding(Rounding::same(5.0))
-                                        .min_size(Vec2::new(130.0, 28.0)),
-                                )
+                            ui.painter().rect_filled(pill_rect, Rounding::same(6.0), en_bg);
+                            ui.painter().rect_stroke(pill_rect, Rounding::same(6.0), en_stroke);
+                            let dot_c = Pos2::new(pill_rect.left() + 18.0, pill_rect.center().y);
+                            if active {
+                                ui.painter().circle_filled(dot_c, 6.0, Color32::from_rgba_unmultiplied(74, 222, 128, 40));
+                                ui.painter().circle_filled(dot_c, 3.6, en_col);
+                            } else {
+                                ui.painter().circle_stroke(dot_c, 3.6, Stroke::new(1.4, en_col));
+                            }
+                            ui.painter().text(
+                                Pos2::new(pill_rect.left() + 31.0, pill_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                en_txt,
+                                egui::FontId::proportional(12.2),
+                                en_col,
+                            );
+                            if pill_resp
+                                .on_hover_text(if active {
+                                    "Click to pause automatic rule switching"
+                                } else {
+                                    "Click to resume automatic rule switching"
+                                })
                                 .clicked()
                             {
                                 self.app_rules_config.enabled = !self.app_rules_config.enabled;
+                                self.show_toast(if self.app_rules_config.enabled {
+                                    "Background watcher resumed"
+                                } else {
+                                    "Background watcher paused"
+                                });
                                 changed = true;
                             }
                         });
@@ -4927,54 +5131,113 @@ impl AcerQuickSettingsApp {
                     ui.separator();
                     ui.add_space(10.0);
 
-                    // Add Executable Card
+                    // Add Application Rule Card
+                    let mut submit_rule = false;
                     egui::Frame::none()
                         .fill(self.theme.surface_bg())
                         .stroke(Stroke::new(1.0_f32, self.theme.surface_border()))
-                        .rounding(Rounding::same(6.0))
-                        .inner_margin(Margin::same(12.0))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::same(14.0))
                         .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new("➕ Add Application Rule")
-                                    .strong()
-                                    .size(13.5)
-                                    .color(accent),
-                            );
+                            ui.horizontal(|ui| {
+                                let (plus_rect, _) = ui.allocate_exact_size(Vec2::new(12.0, 12.0), egui::Sense::hover());
+                                Self::paint_plus_icon(ui.painter(), plus_rect.center(), 4.5, accent);
+                                ui.label(
+                                    egui::RichText::new("Add Application Rule")
+                                        .strong()
+                                        .size(13.0)
+                                        .color(accent),
+                                );
+                            });
                             ui.add_space(8.0);
 
-                            // Row 1: Executable Input + Browse + Running Apps Picker
+                            // Row 1: Bordered Input + Browse Button + Running Apps Toggle
+                            let browse_w = if cfg!(windows) { 114.0 } else { 116.0 };
+                            let running_w = 112.0;
+                            let gap = 6.0;
+                            let mut input_enter = false;
                             ui.horizontal(|ui| {
-                                let hint_txt = if cfg!(windows) {
-                                    "e.g. eldenring.exe or C:\\Games\\app.exe"
-                                } else {
-                                    "e.g. vlc, steam, or /usr/bin/mpv"
-                                };
-                                let edit_w = (ui.available_width() - 256.0).max(160.0);
-                                ui.add_sized(
-                                    [edit_w, 28.0],
-                                    egui::TextEdit::singleline(&mut self.app_rule_exe_input)
-                                        .font(egui::FontId::proportional(13.0))
-                                        .hint_text(hint_txt),
+                                ui.spacing_mut().item_spacing.x = gap;
+                                let edit_w = (ui.available_width() - browse_w - running_w - gap * 2.0).max(160.0);
+
+                                let input_id = ui.make_persistent_id("app_rule_exe_input_field");
+                                let has_focus = ui.memory(|m| m.has_focus(input_id));
+                                let field_frame = egui::Frame::none()
+                                    .fill(Color32::from_rgb(12, 15, 22))
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        if has_focus { accent } else { Color32::from_rgb(42, 52, 70) },
+                                    ))
+                                    .rounding(Rounding::same(5.0))
+                                    .inner_margin(Margin::symmetric(8.0, 5.0));
+
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(edit_w, 30.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        field_frame.show(ui, |ui| {
+                                            ui.set_min_size(Vec2::new(edit_w - 16.0, 18.0));
+                                            let hint_txt = if cfg!(windows) {
+                                                "e.g. eldenring.exe or C:\\Games\\app.exe"
+                                            } else {
+                                                "e.g. vlc, steam, or /usr/bin/mpv"
+                                            };
+                                            let clear_reserve = if self.app_rule_exe_input.is_empty() { 0.0 } else { 20.0 };
+                                            let resp = ui.add(
+                                                egui::TextEdit::singleline(&mut self.app_rule_exe_input)
+                                                    .id(input_id)
+                                                    .frame(false)
+                                                    .desired_width((edit_w - 22.0 - clear_reserve).max(80.0))
+                                                    .font(egui::FontId::proportional(12.8))
+                                                    .hint_text(
+                                                        egui::RichText::new(hint_txt)
+                                                            .color(Color32::from_rgb(100, 114, 138)),
+                                                    ),
+                                            );
+                                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                                input_enter = true;
+                                            }
+                                            if !self.app_rule_exe_input.is_empty() {
+                                                let (cr, cresp) = ui.allocate_exact_size(Vec2::new(16.0, 16.0), egui::Sense::click());
+                                                let cc = if cresp.hovered() { Color32::WHITE } else { Color32::from_rgb(130, 142, 165) };
+                                                let p = cr.center();
+                                                ui.painter().line_segment([p + Vec2::new(-3.5, -3.5), p + Vec2::new(3.5, 3.5)], Stroke::new(1.3, cc));
+                                                ui.painter().line_segment([p + Vec2::new(-3.5, 3.5), p + Vec2::new(3.5, -3.5)], Stroke::new(1.3, cc));
+                                                if cresp.on_hover_text("Clear").clicked() {
+                                                    self.app_rule_exe_input.clear();
+                                                }
+                                            }
+                                        });
+                                    },
                                 );
 
+                                // Browse Button (vector folder icon)
+                                let (b_rect, b_resp) = ui.allocate_exact_size(
+                                    Vec2::new(browse_w, 30.0),
+                                    if self.browsing_exe { egui::Sense::hover() } else { egui::Sense::click() },
+                                );
+                                let b_hov = b_resp.hovered() && !self.browsing_exe;
+                                let b_bg = if b_hov { Color32::from_rgb(36, 46, 66) } else { Color32::from_rgb(26, 33, 47) };
+                                let b_stroke = Stroke::new(1.0_f32, if b_hov { accent } else { Color32::from_rgb(50, 62, 84) });
+                                let b_col = if self.browsing_exe { Color32::from_rgb(130, 144, 168) } else { self.theme.text_primary() };
+                                ui.painter().rect_filled(b_rect, Rounding::same(5.0), b_bg);
+                                ui.painter().rect_stroke(b_rect, Rounding::same(5.0), b_stroke);
+                                Self::paint_folder_icon(ui.painter(), Pos2::new(b_rect.left() + 18.0, b_rect.center().y), b_col);
                                 let browse_lbl = if self.browsing_exe {
                                     "Waiting..."
                                 } else if cfg!(windows) {
-                                    "📁 Browse .exe"
+                                    "Browse .exe"
                                 } else {
-                                    "📁 Browse App"
+                                    "Browse App"
                                 };
-                                if ui
-                                    .add_enabled(
-                                        !self.browsing_exe,
-                                        egui::Button::new(egui::RichText::new(browse_lbl).size(12.0).color(self.theme.text_primary()))
-                                            .fill(Color32::from_rgb(30, 38, 54))
-                                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(54, 66, 90)))
-                                            .rounding(Rounding::same(5.0))
-                                            .min_size(Vec2::new(112.0, 28.0)),
-                                    )
-                                    .clicked()
-                                {
+                                ui.painter().text(
+                                    Pos2::new(b_rect.left() + 31.0, b_rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    browse_lbl,
+                                    egui::FontId::proportional(12.2),
+                                    b_col,
+                                );
+                                if b_resp.clicked() && !self.browsing_exe {
                                     self.browsing_exe = true;
                                     let tx = self.tx_browse_exe.clone();
                                     std::thread::spawn(move || {
@@ -4983,340 +5246,551 @@ impl AcerQuickSettingsApp {
                                     });
                                 }
 
-                                let pick_lbl = if self.show_running_apps_picker {
-                                    "🖥 Running ▲"
+                                // Running Apps Picker Toggle (vector monitor + chevron)
+                                let (r_rect, r_resp) = ui.allocate_exact_size(Vec2::new(running_w, 30.0), egui::Sense::click());
+                                let r_hov = r_resp.hovered();
+                                let r_open = self.show_running_apps_picker;
+                                let r_bg = if r_open {
+                                    self.theme.badge_bg()
+                                } else if r_hov {
+                                    Color32::from_rgb(32, 40, 58)
                                 } else {
-                                    "🖥 Running ▼"
+                                    Color32::from_rgb(24, 29, 40)
                                 };
-                                if ui
-                                    .add(
-                                        egui::Button::new(egui::RichText::new(pick_lbl).size(12.0).color(self.theme.text_primary()))
-                                            .fill(if self.show_running_apps_picker { self.theme.badge_bg() } else { Color32::from_rgb(24, 28, 38) })
-                                            .stroke(Stroke::new(1.0_f32, if self.show_running_apps_picker { accent } else { Color32::from_rgb(48, 58, 78) }))
-                                            .rounding(Rounding::same(5.0))
-                                            .min_size(Vec2::new(128.0, 28.0)),
-                                    )
-                                    .clicked()
-                                {
+                                let r_stroke = Stroke::new(
+                                    1.0_f32,
+                                    if r_open || r_hov { accent } else { Color32::from_rgb(48, 58, 78) },
+                                );
+                                let r_col = if r_open { Color32::WHITE } else { self.theme.text_primary() };
+                                ui.painter().rect_filled(r_rect, Rounding::same(5.0), r_bg);
+                                ui.painter().rect_stroke(r_rect, Rounding::same(5.0), r_stroke);
+                                Self::paint_monitor_icon(ui.painter(), Pos2::new(r_rect.left() + 18.0, r_rect.center().y), if r_open { accent } else { r_col });
+                                ui.painter().text(
+                                    Pos2::new(r_rect.left() + 31.0, r_rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    "Running",
+                                    egui::FontId::proportional(12.2),
+                                    r_col,
+                                );
+                                Self::paint_chevron(ui.painter(), Pos2::new(r_rect.right() - 16.0, r_rect.center().y), r_open, if r_open { accent } else { Color32::from_rgb(160, 174, 198) });
+                                if r_resp.on_hover_text("Pick from currently running applications").clicked() {
                                     self.show_running_apps_picker = !self.show_running_apps_picker;
                                     if self.show_running_apps_picker {
-                                        self.app_rule_running_apps = crate::app_rules::list_visible_running_apps();
+                                        self.refresh_running_apps_async();
                                     }
                                 }
                             });
 
-                            ui.add_space(8.0);
+                            // Determine normalized preview & whether this updates an existing rule
+                            let parsed_preview = crate::app_rules::normalize_exe_input(&self.app_rule_exe_input);
+                            let is_updating_existing = parsed_preview.as_ref().map(|(name, _)| {
+                                let lower = name.to_ascii_lowercase();
+                                self.app_rules_config
+                                    .rules
+                                    .iter()
+                                    .any(|r| r.exe_name.to_ascii_lowercase() == lower)
+                            }).unwrap_or(false);
 
-                            // Row 2: Mode, On Exit, Add Button
+                            if !self.app_rule_exe_input.trim().is_empty() {
+                                ui.add_space(4.0);
+                                match &parsed_preview {
+                                    Some((name, Some(_))) => {
+                                        ui.label(
+                                            egui::RichText::new(format!("Matches executable: {name}"))
+                                                .size(11.0)
+                                                .color(Color32::from_rgb(120, 140, 168)),
+                                        );
+                                    }
+                                    None => {
+                                        ui.label(
+                                            egui::RichText::new("Enter a valid executable filename (not a bare directory).")
+                                                .size(11.0)
+                                                .color(Color32::from_rgb(248, 113, 113)),
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            }
+
+                            ui.add_space(10.0);
+
+                            // Aligned 2x2 Options Grid + Right-aligned Add/Update Rule button
+                            let bl_label = |v: Option<u32>| -> &'static str {
+                                match v {
+                                    None => "Keep",
+                                    Some(0) => "Off",
+                                    Some(1) => "Lv 1",
+                                    Some(2) => "Lv 2",
+                                    Some(3) => "Lv 3",
+                                    _ => "Lv 4",
+                                }
+                            };
+
                             ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("On Launch:").size(12.5).color(Color32::from_rgb(165, 178, 198)));
-                                egui::ComboBox::from_id_source("add_rule_mode")
-                                    .selected_text(egui::RichText::new(&self.app_rule_mode_input).size(12.5).color(Color32::WHITE))
-                                    .width(105.0)
-                                    .show_ui(ui, |ui| {
-                                        for &m in crate::app_rules::APP_MODE_OPTIONS {
-                                            ui.selectable_value(&mut self.app_rule_mode_input, m.to_string(), m);
-                                        }
-                                    });
-
-                                ui.add_space(10.0);
-                                ui.label(egui::RichText::new("On Exit:").size(12.5).color(Color32::from_rgb(165, 178, 198)));
-                                egui::ComboBox::from_id_source("add_rule_exit")
-                                    .selected_text(egui::RichText::new(&self.app_rule_exit_input).size(12.5).color(Color32::WHITE))
-                                    .width(105.0)
-                                    .show_ui(ui, |ui| {
-                                        for &m in crate::app_rules::APP_EXIT_OPTIONS {
-                                            ui.selectable_value(&mut self.app_rule_exit_input, m.to_string(), m);
-                                        }
-                                    });
-
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    let can_add = !self.app_rule_exe_input.trim().is_empty();
-                                    if ui
-                                        .add_enabled(
-                                            can_add,
-                                            egui::Button::new(
-                                                egui::RichText::new("➕ Add Rule")
-                                                    .size(13.0)
-                                                    .color(Color32::WHITE)
-                                                    .strong(),
-                                            )
-                                            .fill(if can_add { accent } else { Color32::from_rgb(34, 40, 52) })
-                                            .rounding(Rounding::same(5.0))
-                                            .min_size(Vec2::new(104.0, 28.0)),
-                                        )
-                                        .clicked()
-                                    {
-                                        if let Some((exe_name, exe_path)) =
-                                            crate::app_rules::normalize_exe_input(&self.app_rule_exe_input)
-                                        {
-                                            let lower = exe_name.to_ascii_lowercase();
-                                            if let Some(existing) = self
-                                                .app_rules_config
-                                                .rules
-                                                .iter_mut()
-                                                .find(|r| r.exe_name.to_ascii_lowercase() == lower)
-                                            {
-                                                existing.enabled = true;
-                                                existing.mode = self.app_rule_mode_input.clone();
-                                                existing.on_exit = self.app_rule_exit_input.clone();
-                                                existing.brightness = self.app_rule_brightness_input;
-                                                existing.bluelight = self.app_rule_bluelight_input;
-                                                if exe_path.is_some() {
-                                                    existing.exe_path = exe_path;
+                                egui::Grid::new("add_rule_options_grid")
+                                    .num_columns(4)
+                                    .spacing([10.0, 8.0])
+                                    .show(ui, |ui| {
+                                        ui.label(egui::RichText::new("On Launch:").size(12.0).color(Color32::from_rgb(165, 178, 198)));
+                                        egui::ComboBox::from_id_source("add_rule_mode")
+                                            .selected_text(egui::RichText::new(&self.app_rule_mode_input).size(12.0).color(Color32::WHITE))
+                                            .width(106.0)
+                                            .show_ui(ui, |ui| {
+                                                for &m in crate::app_rules::APP_MODE_OPTIONS {
+                                                    ui.selectable_value(&mut self.app_rule_mode_input, m.to_string(), m);
                                                 }
-                                                self.show_toast(format!("Updated rule for {exe_name}"));
-                                            } else {
-                                                self.app_rules_config.rules.push(crate::app_rules::AppModeRule {
-                                                    enabled: true,
-                                                    exe_name: exe_name.clone(),
-                                                    exe_path,
-                                                    mode: self.app_rule_mode_input.clone(),
-                                                    on_exit: self.app_rule_exit_input.clone(),
-                                                    brightness: self.app_rule_brightness_input,
-                                                    bluelight: self.app_rule_bluelight_input,
-                                                });
-                                                self.show_toast(format!("Added rule: {exe_name} → {}", self.app_rule_mode_input));
-                                            }
-                                            self.app_rule_exe_input.clear();
-                                            changed = true;
+                                            });
+
+                                        ui.label(egui::RichText::new("On Exit:").size(12.0).color(Color32::from_rgb(165, 178, 198)));
+                                        egui::ComboBox::from_id_source("add_rule_exit")
+                                            .selected_text(egui::RichText::new(&self.app_rule_exit_input).size(12.0).color(Color32::WHITE))
+                                            .width(106.0)
+                                            .show_ui(ui, |ui| {
+                                                for &m in crate::app_rules::APP_EXIT_OPTIONS {
+                                                    ui.selectable_value(&mut self.app_rule_exit_input, m.to_string(), m);
+                                                }
+                                            });
+                                        ui.end_row();
+
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            let (sr, _) = ui.allocate_exact_size(Vec2::new(12.0, 12.0), egui::Sense::hover());
+                                            Self::paint_sun_icon(ui.painter(), sr.center(), Color32::from_rgb(250, 204, 21));
+                                            ui.label(egui::RichText::new("Brightness:").size(12.0).color(Color32::from_rgb(148, 163, 184)));
+                                        });
+                                        let br_txt = match self.app_rule_brightness_input {
+                                            None => "Keep".to_string(),
+                                            Some(v) => format!("{v}%"),
+                                        };
+                                        egui::ComboBox::from_id_source("add_rule_brightness")
+                                            .selected_text(egui::RichText::new(br_txt).size(12.0).color(Color32::WHITE))
+                                            .width(106.0)
+                                            .show_ui(ui, |ui| {
+                                                ui.selectable_value(&mut self.app_rule_brightness_input, None, "Keep");
+                                                for v in [10, 20, 30, 40, 50, 60, 70, 80, 90, 100] {
+                                                    ui.selectable_value(&mut self.app_rule_brightness_input, Some(v), format!("{v}%"));
+                                                }
+                                            });
+
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            let (shr, _) = ui.allocate_exact_size(Vec2::new(12.0, 12.0), egui::Sense::hover());
+                                            Self::paint_shield_icon(ui.painter(), shr.center(), Color32::from_rgb(96, 165, 250));
+                                            ui.label(egui::RichText::new("Blue Light:").size(12.0).color(Color32::from_rgb(148, 163, 184)));
+                                        });
+                                        egui::ComboBox::from_id_source("add_rule_bluelight")
+                                            .selected_text(egui::RichText::new(bl_label(self.app_rule_bluelight_input)).size(12.0).color(Color32::WHITE))
+                                            .width(106.0)
+                                            .show_ui(ui, |ui| {
+                                                ui.selectable_value(&mut self.app_rule_bluelight_input, None, "Keep");
+                                                ui.selectable_value(&mut self.app_rule_bluelight_input, Some(0), "Off");
+                                                ui.selectable_value(&mut self.app_rule_bluelight_input, Some(1), "Lv 1");
+                                                ui.selectable_value(&mut self.app_rule_bluelight_input, Some(2), "Lv 2");
+                                                ui.selectable_value(&mut self.app_rule_bluelight_input, Some(3), "Lv 3");
+                                                ui.selectable_value(&mut self.app_rule_bluelight_input, Some(4), "Lv 4");
+                                            });
+                                        ui.end_row();
+                                    });
+
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Max), |ui| {
+                                    let can_add = parsed_preview.is_some();
+                                    let btn_size = Vec2::new(122.0, 32.0);
+                                    let (add_rect, add_resp) = ui.allocate_exact_size(
+                                        btn_size,
+                                        if can_add { egui::Sense::click() } else { egui::Sense::hover() },
+                                    );
+                                    let hov = add_resp.hovered() && can_add;
+                                    let add_bg = if can_add {
+                                        if hov { accent } else { Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 215) }
+                                    } else {
+                                        Color32::from_rgb(26, 31, 42)
+                                    };
+                                    let add_stroke = Stroke::new(
+                                        1.0_f32,
+                                        if can_add { accent } else { Color32::from_rgb(44, 52, 68) },
+                                    );
+                                    let add_fg = if can_add {
+                                        Color32::from_rgb(10, 14, 20)
+                                    } else {
+                                        Color32::from_rgb(105, 118, 138)
+                                    };
+                                    ui.painter().rect_filled(add_rect, Rounding::same(6.0), add_bg);
+                                    ui.painter().rect_stroke(add_rect, Rounding::same(6.0), add_stroke);
+                                    Self::paint_plus_icon(ui.painter(), Pos2::new(add_rect.left() + 18.0, add_rect.center().y), 4.2, add_fg);
+                                    ui.painter().text(
+                                        Pos2::new(add_rect.left() + 28.0, add_rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        if is_updating_existing { "Update Rule" } else { "Add Rule" },
+                                        egui::FontId::proportional(12.5),
+                                        add_fg,
+                                    );
+                                    let tip = if can_add {
+                                        if is_updating_existing {
+                                            "Update existing rule (Enter)"
+                                        } else {
+                                            "Save new auto-mode rule (Enter)"
                                         }
+                                    } else {
+                                        "Enter an executable name or path first"
+                                    };
+                                    if add_resp.on_hover_text(tip).clicked() && can_add {
+                                        submit_rule = true;
                                     }
                                 });
                             });
 
-                            ui.add_space(6.0);
-
-                            // Row 2b: Optional Brightness & Blue Light Overrides
-                            ui.horizontal(|ui| {
-                                let br_txt = match self.app_rule_brightness_input {
-                                    None => "Keep".to_string(),
-                                    Some(v) => format!("{v}%"),
-                                };
-                                ui.label(egui::RichText::new("☀ Brightness:").size(12.0).color(Color32::from_rgb(148, 163, 184)));
-                                egui::ComboBox::from_id_source("add_rule_brightness")
-                                    .selected_text(egui::RichText::new(br_txt).size(12.0).color(Color32::WHITE))
-                                    .width(86.0)
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut self.app_rule_brightness_input, None, "Keep");
-                                        for v in [10, 20, 30, 40, 50, 60, 70, 80, 90, 100] {
-                                            ui.selectable_value(&mut self.app_rule_brightness_input, Some(v), format!("{v}%"));
+                            if (submit_rule || input_enter) && parsed_preview.is_some() {
+                                if let Some((exe_name, exe_path)) = parsed_preview {
+                                    let lower = exe_name.to_ascii_lowercase();
+                                    if let Some(existing) = self
+                                        .app_rules_config
+                                        .rules
+                                        .iter_mut()
+                                        .find(|r| r.exe_name.to_ascii_lowercase() == lower)
+                                    {
+                                        existing.enabled = true;
+                                        existing.mode = self.app_rule_mode_input.clone();
+                                        existing.on_exit = self.app_rule_exit_input.clone();
+                                        existing.brightness = self.app_rule_brightness_input;
+                                        existing.bluelight = self.app_rule_bluelight_input;
+                                        if exe_path.is_some() {
+                                            existing.exe_path = exe_path;
                                         }
-                                    });
-
-                                ui.add_space(10.0);
-                                let bl_label = |v: Option<u32>| -> &'static str {
-                                    match v {
-                                        None => "Keep",
-                                        Some(0) => "Off",
-                                        Some(1) => "Lv 1",
-                                        Some(2) => "Lv 2",
-                                        Some(3) => "Lv 3",
-                                        _ => "Lv 4",
+                                        self.show_toast(format!("Updated rule for {exe_name}"));
+                                    } else {
+                                        self.app_rules_config.rules.push(crate::app_rules::AppModeRule {
+                                            enabled: true,
+                                            exe_name: exe_name.clone(),
+                                            exe_path,
+                                            mode: self.app_rule_mode_input.clone(),
+                                            on_exit: self.app_rule_exit_input.clone(),
+                                            brightness: self.app_rule_brightness_input,
+                                            bluelight: self.app_rule_bluelight_input,
+                                        });
+                                        self.show_toast(format!("Added rule: {exe_name} -> {}", self.app_rule_mode_input));
                                     }
-                                };
-                                ui.label(egui::RichText::new("🛡 Blue Light:").size(12.0).color(Color32::from_rgb(148, 163, 184)));
-                                egui::ComboBox::from_id_source("add_rule_bluelight")
-                                    .selected_text(egui::RichText::new(bl_label(self.app_rule_bluelight_input)).size(12.0).color(Color32::WHITE))
-                                    .width(86.0)
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut self.app_rule_bluelight_input, None, "Keep");
-                                        ui.selectable_value(&mut self.app_rule_bluelight_input, Some(0), "Off");
-                                        ui.selectable_value(&mut self.app_rule_bluelight_input, Some(1), "Lv 1");
-                                        ui.selectable_value(&mut self.app_rule_bluelight_input, Some(2), "Lv 2");
-                                        ui.selectable_value(&mut self.app_rule_bluelight_input, Some(3), "Lv 3");
-                                        ui.selectable_value(&mut self.app_rule_bluelight_input, Some(4), "Lv 4");
-                                    });
-                            });
-
-                            ui.add_space(8.0);
+                                    self.app_rule_exe_input.clear();
+                                    changed = true;
+                                }
+                            }
 
                             if self.show_running_apps_picker {
-                                ui.add_space(6.0);
+                                ui.add_space(10.0);
                                 egui::Frame::none()
-                                    .fill(Color32::from_rgb(13, 16, 22))
-                                    .stroke(Stroke::new(1.0_f32, self.theme.surface_border()))
-                                    .rounding(Rounding::same(5.0))
-                                    .inner_margin(Margin::same(8.0))
+                                    .fill(Color32::from_rgb(12, 15, 22))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 48, 66)))
+                                    .rounding(Rounding::same(6.0))
+                                    .inner_margin(Margin::same(10.0))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
-                                            ui.label(egui::RichText::new("Select a running application:").size(11.5).color(self.theme.text_muted()));
+                                            ui.label(
+                                                egui::RichText::new("Select a running application:")
+                                                    .strong()
+                                                    .size(11.8)
+                                                    .color(Color32::from_rgb(190, 204, 225)),
+                                            );
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new(egui::RichText::new("🔄 Refresh").size(11.5).color(accent))
-                                                            .fill(Color32::from_rgb(20, 26, 36))
-                                                            .stroke(Stroke::new(1.0_f32, self.theme.surface_border()))
-                                                            .rounding(Rounding::same(4.0))
-                                                            .min_size(Vec2::new(78.0, 22.0)),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.app_rule_running_apps = crate::app_rules::list_visible_running_apps();
+                                                let (ref_rect, ref_resp) = ui.allocate_exact_size(Vec2::new(78.0, 24.0), egui::Sense::click());
+                                                let ref_hov = ref_resp.hovered();
+                                                ui.painter().rect_filled(
+                                                    ref_rect,
+                                                    Rounding::same(4.0),
+                                                    if ref_hov { Color32::from_rgb(30, 40, 56) } else { Color32::from_rgb(20, 26, 36) },
+                                                );
+                                                ui.painter().rect_stroke(
+                                                    ref_rect,
+                                                    Rounding::same(4.0),
+                                                    Stroke::new(1.0_f32, if ref_hov { accent } else { Color32::from_rgb(44, 54, 72) }),
+                                                );
+                                                Self::paint_refresh_icon(ui.painter(), Pos2::new(ref_rect.left() + 14.0, ref_rect.center().y), accent);
+                                                ui.painter().text(
+                                                    Pos2::new(ref_rect.left() + 24.0, ref_rect.center().y),
+                                                    egui::Align2::LEFT_CENTER,
+                                                    if self.loading_running_apps { "..." } else { "Refresh" },
+                                                    egui::FontId::proportional(11.3),
+                                                    accent,
+                                                );
+                                                if ref_resp.clicked() {
+                                                    self.refresh_running_apps_async();
                                                 }
                                             });
                                         });
-                                        ui.add_space(4.0);
-                                        if self.app_rule_running_apps.is_empty() {
+                                        ui.add_space(6.0);
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.app_rule_running_filter)
+                                                .desired_width(ui.available_width())
+                                                .font(egui::FontId::proportional(12.0))
+                                                .hint_text("Filter running apps..."),
+                                        );
+                                        ui.add_space(6.0);
+
+                                        if self.loading_running_apps && self.app_rule_running_apps.is_empty() {
                                             ui.label(
-                                                egui::RichText::new("No visible desktop apps detected.")
-                                                    .size(12.5)
+                                                egui::RichText::new("Scanning running applications...")
+                                                    .size(12.0)
                                                     .color(Color32::from_rgb(148, 163, 184)),
                                             );
                                         } else {
-                                            egui::ScrollArea::vertical()
-                                                .id_source("running_apps_scroll")
-                                                .max_height(150.0)
-                                                .auto_shrink([false, false])
-                                                .show(ui, |ui| {
-                                                    let apps = self.app_rule_running_apps.clone();
-                                                    for app in apps {
-                                                        let label = format!("{}  —  {}", app.exe_name, app.window_title);
-                                                        if ui
-                                                            .add(
-                                                                egui::Button::new(
-                                                                    egui::RichText::new(label)
-                                                                        .size(12.5)
-                                                                        .color(Color32::from_rgb(220, 230, 245)),
-                                                                )
-                                                                .fill(Color32::from_rgb(20, 24, 34))
-                                                                .min_size(Vec2::new(ui.available_width(), 26.0)),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            self.app_rule_exe_input =
-                                                                app.exe_path.unwrap_or(app.exe_name);
-                                                            self.show_running_apps_picker = false;
+                                            let filter_lower = self.app_rule_running_filter.trim().to_ascii_lowercase();
+                                            let filtered: Vec<_> = self
+                                                .app_rule_running_apps
+                                                .iter()
+                                                .filter(|a| {
+                                                    filter_lower.is_empty()
+                                                        || a.exe_name.to_ascii_lowercase().contains(&filter_lower)
+                                                        || a.window_title.to_ascii_lowercase().contains(&filter_lower)
+                                                })
+                                                .cloned()
+                                                .collect();
+                                            if filtered.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new("No matching desktop apps found.")
+                                                        .size(12.0)
+                                                        .color(Color32::from_rgb(148, 163, 184)),
+                                                );
+                                            } else {
+                                                egui::ScrollArea::vertical()
+                                                    .id_source("running_apps_scroll")
+                                                    .max_height(140.0)
+                                                    .auto_shrink([false, false])
+                                                    .show(ui, |ui| {
+                                                        for app in filtered {
+                                                            let full_tip = app.exe_path.clone().unwrap_or_else(|| app.exe_name.clone());
+                                                            let (row_rect, row_resp) = ui.allocate_exact_size(
+                                                                Vec2::new(ui.available_width(), 26.0),
+                                                                egui::Sense::click(),
+                                                            );
+                                                            let r_hov = row_resp.hovered();
+                                                            ui.painter().rect_filled(
+                                                                row_rect,
+                                                                Rounding::same(4.0),
+                                                                if r_hov { Color32::from_rgb(28, 38, 54) } else { Color32::from_rgb(18, 22, 31) },
+                                                            );
+                                                            if r_hov {
+                                                                ui.painter().rect_stroke(row_rect, Rounding::same(4.0), Stroke::new(1.0_f32, accent));
+                                                            }
+                                                            let detail = if app.window_title == app.exe_name {
+                                                                String::new()
+                                                            } else {
+                                                                format!("  —  {}", app.window_title)
+                                                            };
+                                                            let combined = format!("{}{detail}", app.exe_name);
+                                                            let truncated = if combined.chars().count() > 68 {
+                                                                let mut s: String = combined.chars().take(67).collect();
+                                                                s.push('…');
+                                                                s
+                                                            } else {
+                                                                combined
+                                                            };
+                                                            ui.painter().text(
+                                                                Pos2::new(row_rect.left() + 10.0, row_rect.center().y),
+                                                                egui::Align2::LEFT_CENTER,
+                                                                truncated,
+                                                                egui::FontId::proportional(12.0),
+                                                                if r_hov { Color32::WHITE } else { Color32::from_rgb(215, 225, 240) },
+                                                            );
+                                                            if row_resp.on_hover_text(full_tip).clicked() {
+                                                                self.app_rule_exe_input = app.exe_path.unwrap_or(app.exe_name);
+                                                                self.app_rule_running_filter.clear();
+                                                                self.show_running_apps_picker = false;
+                                                            }
+                                                            ui.add_space(2.0);
                                                         }
-                                                    }
-                                                });
+                                                    });
+                                            }
                                         }
                                     });
                             }
                         });
 
-                    ui.add_space(10.0);
+                    ui.add_space(12.0);
+
+                    if !self.app_rules_config.enabled && !self.app_rules_config.rules.is_empty() {
+                        egui::Frame::none()
+                            .fill(Color32::from_rgb(48, 36, 16))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(180, 120, 32)))
+                            .rounding(Rounding::same(5.0))
+                            .inner_margin(Margin::symmetric(10.0, 6.0))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new("Watcher is paused — configured rules will not trigger automatically.")
+                                        .size(11.5)
+                                        .color(Color32::from_rgb(251, 191, 36)),
+                                );
+                            });
+                        ui.add_space(8.0);
+                    }
 
                     // Configured Rules Header
                     ui.horizontal(|ui| {
+                        let (l_rect, _) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), egui::Sense::hover());
+                        Self::paint_list_icon(ui.painter(), l_rect.center(), Color32::from_rgb(180, 194, 218));
                         ui.label(
-                            egui::RichText::new(format!("📋 Configured Rules ({})", self.app_rules_config.rules.len()))
+                            egui::RichText::new(format!("Configured Rules ({})", self.app_rules_config.rules.len()))
                                 .strong()
-                                .size(13.5)
-                                .color(Color32::from_rgb(200, 212, 230)),
+                                .size(13.2)
+                                .color(Color32::from_rgb(210, 220, 236)),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
                                 egui::RichText::new("Auto-saved to background watcher")
-                                    .size(11.5)
-                                    .color(Color32::from_rgb(140, 152, 172)),
+                                    .size(11.3)
+                                    .color(Color32::from_rgb(128, 142, 165)),
                             );
                         });
                     });
                     ui.add_space(6.0);
 
-                    // Rules List
-                    let list_h = (ui.available_height() - 6.0).max(100.0);
+                    // Reserve space for inline toast bar at bottom
+                    let toast_reserve = 30.0;
+                    let list_h = (ui.available_height() - toast_reserve).max(110.0);
                     egui::ScrollArea::vertical()
                         .id_source("app_rules_list_scroll")
                         .max_height(list_h)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             if self.app_rules_config.rules.is_empty() {
-                                egui::Frame::none()
-                                    .fill(Color32::from_rgb(15, 18, 24))
-                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(28, 34, 46)))
-                                    .rounding(Rounding::same(6.0))
-                                    .inner_margin(Margin::same(20.0))
-                                    .show(ui, |ui| {
-                                        ui.vertical_centered(|ui| {
-                                            ui.label(
-                                                egui::RichText::new("No executable rules configured yet.")
-                                                    .size(13.5)
-                                                    .color(Color32::from_rgb(165, 178, 198)),
-                                            );
-                                            ui.add_space(4.0);
-                                            ui.label(
-                                                egui::RichText::new("Browse an .exe, pick a running app, or type a process name above.")
-                                                    .size(12.0)
-                                                    .color(Color32::from_rgb(120, 132, 154)),
-                                            );
-                                        });
-                                    });
+                                let empty_h = list_h.max(120.0);
+                                let (empty_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), empty_h), egui::Sense::hover());
+                                ui.painter().rect_filled(empty_rect, Rounding::same(8.0), Color32::from_rgb(15, 18, 25));
+                                ui.painter().rect_stroke(empty_rect, Rounding::same(8.0), Stroke::new(1.0_f32, Color32::from_rgb(30, 38, 52)));
+
+                                let center = empty_rect.center();
+                                Self::paint_target_icon(ui.painter(), Pos2::new(center.x, center.y - 28.0), Color32::from_rgb(70, 82, 106));
+                                ui.painter().text(
+                                    Pos2::new(center.x, center.y - 2.0),
+                                    egui::Align2::CENTER_CENTER,
+                                    "No application rules configured yet",
+                                    egui::FontId::proportional(13.5),
+                                    Color32::from_rgb(176, 190, 212),
+                                );
+                                let empty_hint = if cfg!(windows) {
+                                    "Browse an .exe, pick a running app, or type a process name above."
+                                } else {
+                                    "Browse an app, pick a running process, or type a process name above."
+                                };
+                                ui.painter().text(
+                                    Pos2::new(center.x, center.y + 20.0),
+                                    egui::Align2::CENTER_CENTER,
+                                    empty_hint,
+                                    egui::FontId::proportional(11.8),
+                                    Color32::from_rgb(114, 128, 152),
+                                );
                             } else {
                                 let mut to_remove: Option<usize> = None;
                                 let mut test_rule: Option<(String, Option<u32>, Option<u32>)> = None;
+                                let active_exe_lower = self
+                                    .active_app_rule
+                                    .as_ref()
+                                    .map(|a| a.exe_name.to_ascii_lowercase());
 
                                 for (idx, rule) in self.app_rules_config.rules.iter_mut().enumerate() {
+                                    let is_live_active = active_exe_lower
+                                        .as_deref()
+                                        .map(|a| a == rule.exe_name.to_ascii_lowercase())
+                                        .unwrap_or(false);
+                                    let rule_id_key = format!(
+                                        "{}_{}",
+                                        rule.exe_name,
+                                        rule.exe_path.as_deref().unwrap_or("")
+                                    );
+                                    let card_stroke = if is_live_active {
+                                        Stroke::new(1.2_f32, accent)
+                                    } else if rule.enabled && self.app_rules_config.enabled {
+                                        Stroke::new(1.0_f32, Color32::from_rgb(40, 50, 68))
+                                    } else {
+                                        Stroke::new(1.0_f32, Color32::from_rgb(28, 34, 46))
+                                    };
                                     egui::Frame::none()
-                                        .fill(Color32::from_rgb(18, 22, 30))
-                                        .stroke(Stroke::new(
-                                            1.0_f32,
-                                            if rule.enabled {
-                                                Color32::from_rgb(38, 46, 64)
-                                            } else {
-                                                Color32::from_rgb(26, 30, 40)
-                                            },
-                                        ))
-                                        .rounding(Rounding::same(5.0))
-                                        .inner_margin(Margin::symmetric(10.0, 8.0))
+                                        .fill(Color32::from_rgb(18, 22, 31))
+                                        .stroke(card_stroke)
+                                        .rounding(Rounding::same(6.0))
+                                        .inner_margin(Margin::symmetric(12.0, 9.0))
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
                                                 if ui.checkbox(&mut rule.enabled, "").changed() {
                                                     changed = true;
                                                 }
 
-                                                let exe_lbl = ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(&rule.exe_name)
-                                                            .strong()
-                                                            .size(13.5)
-                                                            .color(if rule.enabled {
-                                                                Color32::WHITE
-                                                            } else {
-                                                                Color32::from_rgb(140, 150, 170)
-                                                            }),
-                                                    )
-                                                    .truncate(),
+                                                // Reserve width for right-hand controls so long exe names truncate cleanly
+                                                let right_controls_w = 326.0;
+                                                let left_w = (ui.available_width() - right_controls_w).max(90.0);
+                                                ui.allocate_ui_with_layout(
+                                                    Vec2::new(left_w, 24.0),
+                                                    egui::Layout::left_to_right(egui::Align::Center),
+                                                    |ui| {
+                                                        let exe_lbl = ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(&rule.exe_name)
+                                                                    .strong()
+                                                                    .size(13.0)
+                                                                    .color(if rule.enabled {
+                                                                        Color32::WHITE
+                                                                    } else {
+                                                                        Color32::from_rgb(130, 142, 164)
+                                                                    }),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                        if let Some(p) = &rule.exe_path {
+                                                            exe_lbl.on_hover_text(p);
+                                                        }
+                                                        if is_live_active {
+                                                            egui::Frame::none()
+                                                                .fill(self.theme.badge_bg())
+                                                                .stroke(Stroke::new(1.0_f32, accent))
+                                                                .rounding(Rounding::same(4.0))
+                                                                .inner_margin(Margin::symmetric(5.0, 1.0))
+                                                                .show(ui, |ui| {
+                                                                    ui.label(egui::RichText::new("ACTIVE").size(9.5).strong().color(accent));
+                                                                });
+                                                        }
+                                                    },
                                                 );
-                                                if let Some(p) = &rule.exe_path {
-                                                    exe_lbl.on_hover_text(p);
-                                                }
 
                                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                    if ui
-                                                        .add(
-                                                            egui::Button::new(egui::RichText::new("🗑").size(12.5).color(Color32::from_rgb(248, 113, 113)))
-                                                                .fill(Color32::from_rgb(34, 22, 26))
-                                                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(72, 34, 40)))
-                                                                .rounding(Rounding::same(4.0))
-                                                                .min_size(Vec2::new(28.0, 26.0)),
-                                                        )
-                                                        .on_hover_text("Remove rule")
-                                                        .clicked()
-                                                    {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                                                    // Delete button (vector trash)
+                                                    let (del_rect, del_resp) = ui.allocate_exact_size(Vec2::new(26.0, 26.0), egui::Sense::click());
+                                                    let del_hov = del_resp.hovered();
+                                                    ui.painter().rect_filled(
+                                                        del_rect,
+                                                        Rounding::same(4.0),
+                                                        if del_hov { Color32::from_rgb(66, 26, 32) } else { Color32::from_rgb(34, 22, 26) },
+                                                    );
+                                                    ui.painter().rect_stroke(
+                                                        del_rect,
+                                                        Rounding::same(4.0),
+                                                        Stroke::new(1.0_f32, if del_hov { Color32::from_rgb(248, 113, 113) } else { Color32::from_rgb(76, 36, 42) }),
+                                                    );
+                                                    Self::paint_trash_icon(ui.painter(), del_rect.center(), Color32::from_rgb(248, 113, 113));
+                                                    if del_resp.on_hover_text("Remove rule").clicked() {
                                                         to_remove = Some(idx);
                                                     }
 
-                                                    if ui
-                                                        .add(
-                                                            egui::Button::new(egui::RichText::new("▶").size(12.0).color(accent))
-                                                                .fill(Color32::from_rgb(20, 28, 40))
-                                                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 48, 68)))
-                                                                .rounding(Rounding::same(4.0))
-                                                                .min_size(Vec2::new(28.0, 26.0)),
-                                                        )
-                                                        .on_hover_text("Test switching to this mode now")
-                                                        .clicked()
-                                                    {
+                                                    // Test button (vector play)
+                                                    let (play_rect, play_resp) = ui.allocate_exact_size(Vec2::new(26.0, 26.0), egui::Sense::click());
+                                                    let play_hov = play_resp.hovered();
+                                                    ui.painter().rect_filled(
+                                                        play_rect,
+                                                        Rounding::same(4.0),
+                                                        if play_hov { Color32::from_rgb(26, 38, 56) } else { Color32::from_rgb(20, 28, 40) },
+                                                    );
+                                                    ui.painter().rect_stroke(
+                                                        play_rect,
+                                                        Rounding::same(4.0),
+                                                        Stroke::new(1.0_f32, if play_hov { accent } else { Color32::from_rgb(42, 54, 74) }),
+                                                    );
+                                                    Self::paint_play_icon(ui.painter(), play_rect.center(), accent);
+                                                    if play_resp.on_hover_text("Test switching to this mode now").clicked() {
                                                         test_rule = Some((rule.mode.clone(), rule.brightness, rule.bluelight));
                                                     }
 
                                                     let prev_exit = rule.on_exit.clone();
-                                                    let rule_id_key = rule.exe_name.clone();
                                                     egui::ComboBox::from_id_source(format!("rule_exit_{rule_id_key}"))
-                                                        .selected_text(egui::RichText::new(&rule.on_exit).size(12.0).color(Color32::from_rgb(200, 212, 230)))
-                                                        .width(90.0)
+                                                        .selected_text(egui::RichText::new(&rule.on_exit).size(11.8).color(Color32::from_rgb(205, 216, 232)))
+                                                        .width(88.0)
                                                         .show_ui(ui, |ui| {
                                                             for &m in crate::app_rules::APP_EXIT_OPTIONS {
                                                                 ui.selectable_value(&mut rule.on_exit, m.to_string(), m);
@@ -5325,12 +5799,12 @@ impl AcerQuickSettingsApp {
                                                     if rule.on_exit != prev_exit {
                                                         changed = true;
                                                     }
-                                                    ui.label(egui::RichText::new("Exit:").size(12.0).color(Color32::from_rgb(148, 163, 184)));
+                                                    ui.label(egui::RichText::new("Exit:").size(11.5).color(Color32::from_rgb(142, 156, 178)));
 
                                                     let prev_mode = rule.mode.clone();
                                                     egui::ComboBox::from_id_source(format!("rule_mode_{rule_id_key}"))
-                                                        .selected_text(egui::RichText::new(&rule.mode).size(12.0).color(accent).strong())
-                                                        .width(92.0)
+                                                        .selected_text(egui::RichText::new(&rule.mode).size(11.8).color(accent).strong())
+                                                        .width(88.0)
                                                         .show_ui(ui, |ui| {
                                                             for &m in crate::app_rules::APP_MODE_OPTIONS {
                                                                 ui.selectable_value(&mut rule.mode, m.to_string(), m);
@@ -5339,12 +5813,12 @@ impl AcerQuickSettingsApp {
                                                     if rule.mode != prev_mode {
                                                         changed = true;
                                                     }
-                                                    ui.label(egui::RichText::new("→").size(12.5).color(Color32::from_rgb(165, 178, 198)));
+                                                    ui.label(egui::RichText::new("->").size(11.5).color(Color32::from_rgb(142, 156, 178)));
                                                 });
                                             });
 
-                                            // Row 2: Optional Brightness & Blue Light overrides
-                                            ui.add_space(4.0);
+                                            // Row 2: Optional Brightness & Blue Light overrides (vector icons)
+                                            ui.add_space(5.0);
                                             ui.horizontal(|ui| {
                                                 ui.add_space(24.0);
                                                 let prev_br = rule.brightness;
@@ -5352,8 +5826,10 @@ impl AcerQuickSettingsApp {
                                                     None => "Keep".to_string(),
                                                     Some(v) => format!("{v}%"),
                                                 };
-                                                ui.label(egui::RichText::new("☀ Brightness:").size(11.5).color(Color32::from_rgb(140, 152, 172)));
-                                                egui::ComboBox::from_id_source(format!("rule_br_{}", rule.exe_name))
+                                                let (sr, _) = ui.allocate_exact_size(Vec2::new(12.0, 12.0), egui::Sense::hover());
+                                                Self::paint_sun_icon(ui.painter(), sr.center(), Color32::from_rgb(250, 204, 21));
+                                                ui.label(egui::RichText::new("Brightness:").size(11.5).color(Color32::from_rgb(140, 152, 172)));
+                                                egui::ComboBox::from_id_source(format!("rule_br_{rule_id_key}"))
                                                     .selected_text(egui::RichText::new(br_txt).size(11.5).color(Color32::from_rgb(210, 222, 240)))
                                                     .width(74.0)
                                                     .show_ui(ui, |ui| {
@@ -5376,8 +5852,10 @@ impl AcerQuickSettingsApp {
                                                     Some(3) => "Lv 3",
                                                     _ => "Lv 4",
                                                 };
-                                                ui.label(egui::RichText::new("🛡 Blue Light:").size(11.5).color(Color32::from_rgb(140, 152, 172)));
-                                                egui::ComboBox::from_id_source(format!("rule_bl_{}", rule.exe_name))
+                                                let (shr, _) = ui.allocate_exact_size(Vec2::new(12.0, 12.0), egui::Sense::hover());
+                                                Self::paint_shield_icon(ui.painter(), shr.center(), Color32::from_rgb(96, 165, 250));
+                                                ui.label(egui::RichText::new("Blue Light:").size(11.5).color(Color32::from_rgb(140, 152, 172)));
+                                                egui::ComboBox::from_id_source(format!("rule_bl_{rule_id_key}"))
                                                     .selected_text(egui::RichText::new(bl_txt).size(11.5).color(Color32::from_rgb(210, 222, 240)))
                                                     .width(74.0)
                                                     .show_ui(ui, |ui| {
@@ -5393,7 +5871,7 @@ impl AcerQuickSettingsApp {
                                                 }
                                             });
                                         });
-                                    ui.add_space(5.0);
+                                    ui.add_space(6.0);
                                 }
 
                                 if let Some(idx) = to_remove {
@@ -5433,10 +5911,34 @@ impl AcerQuickSettingsApp {
                                 }
                             }
                         });
+
+                    // Inline status toast inside popup viewport so user gets direct feedback here
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let maybe_msg = self
+                            .toast_message
+                            .as_ref()
+                            .filter(|(_, t)| t.elapsed().as_secs_f32() < 3.0)
+                            .map(|(m, _)| m.as_str());
+                        if let Some(msg) = maybe_msg {
+                            let (dr, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), egui::Sense::hover());
+                            ui.painter().circle_filled(dr.center(), 3.0, accent);
+                            ui.label(egui::RichText::new(msg).size(11.3).color(accent));
+                        } else {
+                            let cfg_path = crate::app_rules::AppRulesConfig::config_path();
+                            ui.label(
+                                egui::RichText::new(format!("Config: {}", cfg_path.display()))
+                                    .size(10.5)
+                                    .color(Color32::from_rgb(92, 104, 126)),
+                            );
+                        }
+                    });
                 });
 
             if changed {
-                let _ = self.app_rules_config.save();
+                if let Err(e) = self.app_rules_config.save() {
+                    self.show_toast(format!("Save error: {e}"));
+                }
             }
         });
     }

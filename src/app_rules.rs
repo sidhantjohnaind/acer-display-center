@@ -470,19 +470,53 @@ return names as text
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let mut seen = HashSet::new();
-        for name in snapshot_running_exes() {
-            if name.contains('/') {
-                continue;
-            }
-            if seen.insert(name.clone()) {
-                results.push(RunningAppInfo {
-                    exe_name: name.clone(),
-                    exe_path: None,
-                    window_title: name,
-                });
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for ent in entries.flatten() {
+                if !ent.file_name().to_string_lossy().chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                let Ok(target) = std::fs::read_link(ent.path().join("exe")) else {
+                    continue; // Skip kernel threads and unreadable system daemons
+                };
+                let raw_path = target.to_string_lossy();
+                let cleaned_path = raw_path.strip_suffix(" (deleted)").unwrap_or(&raw_path);
+                let Some(base) = std::path::Path::new(cleaned_path).file_name() else {
+                    continue;
+                };
+                let exe_name = base.to_string_lossy().to_string();
+                let lower = exe_name.to_ascii_lowercase();
+                if lower.is_empty()
+                    || matches!(
+                        lower.as_str(),
+                        "acer_monitor_cli"
+                            | "acer_display_center"
+                            | "amctl"
+                            | "amc"
+                            | "systemd"
+                            | "dbus-daemon"
+                            | "dbus-broker"
+                            | "pipewire"
+                            | "wireplumber"
+                            | "pulseaudio"
+                            | "xdg-desktop-portal"
+                            | "sh"
+                            | "bash"
+                            | "zsh"
+                            | "fish"
+                    )
+                {
+                    continue;
+                }
+                if seen.insert(lower) {
+                    results.push(RunningAppInfo {
+                        exe_name,
+                        exe_path: Some(cleaned_path.to_string()),
+                        window_title: cleaned_path.to_string(),
+                    });
+                }
             }
         }
-        results.sort_by(|a, b| a.exe_name.cmp(&b.exe_name));
+        results.sort_by(|a, b| a.exe_name.to_ascii_lowercase().cmp(&b.exe_name.to_ascii_lowercase()));
     }
 
     results
