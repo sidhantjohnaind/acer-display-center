@@ -2636,12 +2636,37 @@ impl eframe::App for AcerQuickSettingsApp {
                                         // Bottom Utility Dock inside Left Rail (fills empty space cleanly)
                                         ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                                             ui.add_space(2.0);
-                                            // 1. Display Off quick button
-                                            let (pwr_rect, pwr_resp) = ui.allocate_exact_size(Vec2::new(44.0, 32.0), egui::Sense::click());
+                                            // 1. Display Off quick button (vector power icon — avoids missing U+23FB glyph on Linux)
+                                            let (pwr_rect, pwr_resp) = ui.allocate_exact_size(Vec2::new(44.0, 34.0), egui::Sense::click());
                                             let pwr_col = Color32::from_rgb(248, 113, 113);
                                             let pwr_bg = if pwr_resp.hovered() { Color32::from_rgb(44, 20, 24) } else { Color32::from_rgb(22, 16, 20) };
-                                            ui.painter().rect(pwr_rect, Rounding::same(6.0), pwr_bg, Stroke::new(1.0_f32, Color32::from_rgb(68, 30, 36)));
-                                            ui.painter().text(pwr_rect.center(), egui::Align2::CENTER_CENTER, "⏻ Off", egui::FontId::proportional(9.5), pwr_col);
+                                            let pwr_stroke = if pwr_resp.hovered() { Color32::from_rgb(239, 68, 68) } else { Color32::from_rgb(68, 30, 36) };
+                                            ui.painter().rect(pwr_rect, Rounding::same(6.0), pwr_bg, Stroke::new(1.0_f32, pwr_stroke));
+                                            let pc = Pos2::new(pwr_rect.center().x, pwr_rect.top() + 11.5);
+                                            let pr = 4.6;
+                                            let ps = Stroke::new(1.4_f32, pwr_col);
+                                            let segs = 14;
+                                            let start_a = -std::f32::consts::FRAC_PI_2 + 0.62;
+                                            let span_a = std::f32::consts::TAU - 1.24;
+                                            for s_idx in 0..segs {
+                                                let a0 = start_a + (s_idx as f32 / segs as f32) * span_a;
+                                                let a1 = start_a + ((s_idx + 1) as f32 / segs as f32) * span_a;
+                                                ui.painter().line_segment(
+                                                    [pc + Vec2::new(a0.cos() * pr, a0.sin() * pr), pc + Vec2::new(a1.cos() * pr, a1.sin() * pr)],
+                                                    ps,
+                                                );
+                                            }
+                                            ui.painter().line_segment(
+                                                [Pos2::new(pc.x, pc.y - pr - 1.0), Pos2::new(pc.x, pc.y + 0.2)],
+                                                ps,
+                                            );
+                                            ui.painter().text(
+                                                Pos2::new(pwr_rect.center().x, pwr_rect.bottom() - 8.0),
+                                                egui::Align2::CENTER_CENTER,
+                                                "Off",
+                                                egui::FontId::proportional(9.0),
+                                                pwr_col,
+                                            );
                                             if pwr_resp.on_hover_text("Turn monitor display off (standby)").clicked() {
                                                 self.show_toast("Monitor Powering Off (DDC/CI)");
                                                 self.send_cmd(&["power", "off"]);
@@ -3371,7 +3396,12 @@ impl AcerQuickSettingsApp {
 
     fn render_monitor_hero_card(&self, ui: &mut egui::Ui, accent: Color32) {
         let card_h = 74.0;
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), card_h), egui::Sense::hover());
+        let (outer_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), card_h + 2.0), egui::Sense::hover());
+        // Inset by 1px vertically so top border and dual-tone highlight never clip in ScrollArea
+        let rect = Rect::from_min_max(
+            Pos2::new(outer_rect.left() + 0.5, outer_rect.top() + 1.0),
+            Pos2::new(outer_rect.right() - 0.5, outer_rect.bottom() - 1.0),
+        );
         let painter = ui.painter();
 
         // Elevated glass-style card harmonized to active theme
@@ -3380,12 +3410,12 @@ impl AcerQuickSettingsApp {
         // Subtle dual-tone top highlight line (primary -> secondary)
         let mid_x = rect.center().x;
         painter.line_segment(
-            [Pos2::new(rect.left() + 12.0, rect.top() + 0.5), Pos2::new(mid_x, rect.top() + 0.5)],
+            [Pos2::new(rect.left() + 12.0, rect.top() + 1.0), Pos2::new(mid_x, rect.top() + 1.0)],
             Stroke::new(1.4_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 180)),
         );
         let sec = self.theme.secondary();
         painter.line_segment(
-            [Pos2::new(mid_x, rect.top() + 0.5), Pos2::new(rect.right() - 12.0, rect.top() + 0.5)],
+            [Pos2::new(mid_x, rect.top() + 1.0), Pos2::new(rect.right() - 12.0, rect.top() + 1.0)],
             Stroke::new(1.4_f32, Color32::from_rgba_unmultiplied(sec.r(), sec.g(), sec.b(), 180)),
         );
 
