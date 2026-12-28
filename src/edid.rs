@@ -29,7 +29,12 @@ impl EdidInfo {
         let _ = writeln!(out, "  Product Code:     0x{:04X}", self.product_code);
         let serial_disp = if !self.serial_string.is_empty() { self.serial_string.clone() } else { self.serial_number_u32.to_string() };
         let _ = writeln!(out, "  Serial Number:    {}", serial_disp);
-        let _ = writeln!(out, "  Manufactured:     Week {}, Year {}", self.week_of_manufacture, self.year_of_manufacture);
+        let mfg_date = if self.week_of_manufacture == 0xFF {
+            format!("Model Year {}", self.year_of_manufacture)
+        } else {
+            format!("Week {}, Year {}", self.week_of_manufacture, self.year_of_manufacture)
+        };
+        let _ = writeln!(out, "  Manufactured:     {}", mfg_date);
         let _ = writeln!(out, "  EDID Version:     {}", self.edid_version);
         let _ = writeln!(out, "  Signal Type:      {}", if self.is_digital { "Digital" } else { "Analog" });
         if self.color_depth_bits > 0 {
@@ -56,14 +61,30 @@ impl EdidInfo {
             return None;
         }
 
+        // Verify base 128-byte EDID checksum
+        let checksum = bytes[..128].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+        if checksum != 0 {
+            return None;
+        }
+
         let mut info = EdidInfo::default();
 
-        // Manufacturer ID (bytes 8, 9 - 3 compressed 5-bit uppercase letters)
+        // Manufacturer ID (bytes 8, 9 - 3 compressed 5-bit uppercase letters, 1..=26)
         let m_code = u16::from(bytes[8]) << 8 | u16::from(bytes[9]);
-        let c1 = (((m_code >> 10) & 0x1F) as u8 + b'A' - 1) as char;
-        let c2 = (((m_code >> 5) & 0x1F) as u8 + b'A' - 1) as char;
-        let c3 = ((m_code & 0x1F) as u8 + b'A' - 1) as char;
-        info.manufacturer = format!("{c1}{c2}{c3}");
+        let decode_letter = |val: u16| -> char {
+            let v = (val & 0x1F) as u8;
+            if (1..=26).contains(&v) {
+                (b'A' + v - 1) as char
+            } else {
+                '?'
+            }
+        };
+        info.manufacturer = format!(
+            "{}{}{}",
+            decode_letter(m_code >> 10),
+            decode_letter(m_code >> 5),
+            decode_letter(m_code)
+        );
 
         // Product Code (bytes 10, 11 - little endian)
         info.product_code = u16::from(bytes[10]) | (u16::from(bytes[11]) << 8);
@@ -77,12 +98,14 @@ impl EdidInfo {
         info.week_of_manufacture = bytes[16];
         info.year_of_manufacture = 1990 + u16::from(bytes[17]);
 
-        info.edid_version = format!("{}.{}", bytes[18], bytes[19]);
+        let edid_major = bytes[18];
+        let edid_minor = bytes[19];
+        info.edid_version = format!("{edid_major}.{edid_minor}");
 
         // Video Input Definition (byte 20)
         let input_byte = bytes[20];
         info.is_digital = (input_byte & 0x80) != 0;
-        if info.is_digital {
+        if info.is_digital && (edid_major > 1 || (edid_major == 1 && edid_minor >= 4)) {
             info.color_depth_bits = match (input_byte >> 4) & 0x07 {
                 1 => 6,
                 2 => 8,
@@ -105,8 +128,15 @@ impl EdidInfo {
 
             if chunk[0] == 0x00 && chunk[1] == 0x00 && chunk[2] == 0x00 {
                 let tag = chunk[3];
-                let text = String::from_utf8_lossy(&chunk[5..18]);
-                let cleaned = text.trim_matches(char::from(0)).trim().to_string();
+                let raw = &chunk[5..18];
+                let end = raw.iter().position(|&b| b == 0x0A || b == 0x00).unwrap_or(raw.len());
+                let cleaned: String = raw[..end]
+                    .iter()
+                    .filter(|&&b| (0x20..0x7F).contains(&b))
+                    .map(|&b| b as char)
+                    .collect::<String>()
+                    .trim()
+                    .to_string();
 
                 match tag {
                     0xFC => info.model_name = cleaned,       // Monitor Name
@@ -154,5 +184,39 @@ impl EdidInfo {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EdidInfo;
+
+    #[test]
+    fn edid_parse_verifies_checksum_and_filters_descriptors() {
+        let mut block = [0u8; 128];
+        block[0..8].copy_from_slice(&[0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]);
+        // Manufacturer "ACR" -> A=1, C=3, R=18
+        let mfg: u16 = (1 << 10) | (3 << 5) | 18;
+        block[8] = (mfg >> 8) as u8;
+        block[9] = (mfg & 0xFF) as u8;
+        block[16] = 0xFF; // model year flag
+        block[17] = 34;   // 2024
+        block[18] = 1;
+        block[19] = 4;
+        block[20] = 0xA0; // digital, 8-bit in EDID 1.4
+        // Descriptor tag 0xFC with trailing LF and escape junk
+        block[54..59].copy_from_slice(&[0x00, 0x00, 0x00, 0xFC, 0x00]);
+        block[59..68].copy_from_slice(b"VG271U\n\x1bX");
+        // Bad checksum fails
+        block[127] = 1;
+        assert!(EdidInfo::parse(&block).is_none());
+        // Valid checksum succeeds
+        let sum = block[..127].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        block[127] = 0u8.wrapping_sub(sum);
+        let parsed = EdidInfo::parse(&block).expect("valid EDID should parse");
+        assert_eq!(parsed.manufacturer, "ACR");
+        assert_eq!(parsed.model_name, "VG271U");
+        assert_eq!(parsed.color_depth_bits, 8);
+        assert!(parsed.report().contains("Model Year 2024"));
     }
 }

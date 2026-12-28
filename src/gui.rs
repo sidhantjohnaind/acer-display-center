@@ -173,6 +173,8 @@ pub struct GuiSettings {
     pub unified_hdr_bridge: bool,
     #[serde(default)]
     pub low_gpu_mode: bool,
+    #[serde(default)]
+    pub is_pinned: bool,
     #[serde(default = "default_hdr_exit_preset")]
     pub hdr_exit_preset: String,
     #[serde(default = "default_ui_scale")]
@@ -187,6 +189,7 @@ impl Default for GuiSettings {
             theme: AccentTheme::CyberCyan,
             unified_hdr_bridge: true,
             low_gpu_mode: false,
+            is_pinned: false,
             hdr_exit_preset: default_hdr_exit_preset(),
             ui_scale: 1.0,
             last_state: CachedMonitorState::default(),
@@ -207,8 +210,10 @@ impl GuiSettings {
             p
         } else if let Ok(home) = std::env::var("HOME") {
             let config_dir = std::env::var("XDG_CONFIG_HOME")
+                .ok()
                 .map(PathBuf::from)
-                .unwrap_or_else(|_| PathBuf::from(home).join(".config"));
+                .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+                .unwrap_or_else(|| PathBuf::from(home).join(".config"));
             let p = config_dir.join("acer_monitor_cli").join("gui_settings.json");
             if let Some(parent) = p.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -221,14 +226,18 @@ impl GuiSettings {
 
     pub fn load() -> Self {
         let path = Self::config_path();
-        if let Ok(data) = std::fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str::<Self>(&data) {
-                return cfg;
+        match std::fs::read_to_string(&path) {
+            Ok(data) => match serde_json::from_str::<Self>(&data) {
+                Ok(cfg) => cfg,
+                Err(_) => Self::default(),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let def = Self::default();
+                let _ = def.save();
+                def
             }
+            Err(_) => Self::default(),
         }
-        let def = Self::default();
-        let _ = def.save();
-        def
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -716,6 +725,7 @@ pub struct AcerQuickSettingsApp {
     last_user_rg_edit: Instant,
     last_user_gg_edit: Instant,
     last_user_bg_edit: Instant,
+    last_user_misc_edit: Instant,
     created_at: Instant,
     last_frame_instant: Instant,
     has_been_focused: bool,
@@ -725,6 +735,7 @@ pub struct AcerQuickSettingsApp {
     pub report_modal: Option<(String, String)>,
     rx_report: Receiver<(String, String)>,
     pub update_state: UpdateCheckState,
+    pub show_update_modal: bool,
     tx_update: Sender<UpdateCheckState>,
     rx_update: Receiver<UpdateCheckState>,
 
@@ -747,53 +758,179 @@ pub struct AcerQuickSettingsApp {
     pub base_pixels_per_point: f32,
     pub available_monitors: Vec<String>,
     pub selected_monitor_idx: usize,
+    selected_monitor_idx_shared: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub active_app_rule: Option<crate::app_rules::ActiveAppRuleStatus>,
     pub last_active_rule_check: Instant,
 }
 
+const REPO_RELEASES_API: &str =
+    "https://api.github.com/repos/sidhantjohnaind/acer-display-center/releases/latest";
+const REPO_RELEASES_PAGE: &str =
+    "https://github.com/sidhantjohnaind/acer-display-center/releases/latest";
+const REPO_RELEASE_DOWNLOAD_PREFIX: &str =
+    "https://github.com/sidhantjohnaind/acer-display-center/releases/download/";
+const REPO_LATEST_DOWNLOAD_PREFIX: &str =
+    "https://github.com/sidhantjohnaind/acer-display-center/releases/latest/download/";
+
 #[derive(Debug, Clone)]
 pub enum UpdateCheckState {
     Idle,
-    Checking,
+    Checking { started_at: Instant },
     UpToDate(String),
-    Available { version: String, url: String },
-    Error(String),
+    Available {
+        version: String,
+        url: String,
+        asset_url: Option<String>,
+        notes: String,
+    },
+    Installing {
+        version: String,
+        url: String,
+        asset_url: Option<String>,
+        status: String,
+    },
+    Installed {
+        version: String,
+        installed_path: PathBuf,
+    },
+    Error {
+        message: String,
+        version: Option<String>,
+        url: Option<String>,
+        asset_url: Option<String>,
+    },
 }
 
-fn parse_semver(s: &str) -> (u32, u32, u32) {
+fn parse_semver(s: &str) -> Option<(u32, u32, u32)> {
     let clean = s.trim().trim_start_matches(['v', 'V']);
-    let mut parts = clean.split('.').map(|p| {
-        p.chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect::<String>()
-            .parse::<u32>()
-            .unwrap_or(0)
-    });
-    (
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-    )
+    if clean.is_empty() {
+        return None;
+    }
+    // Reject prerelease tags like 1.5.0-rc.1
+    let core = match clean.split_once('-') {
+        Some((_, pre)) if !pre.is_empty() => return None,
+        Some((c, _)) => c,
+        None => clean.split('+').next().unwrap_or(clean),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u32>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u32>().ok()?;
+    Some((major, minor, patch))
 }
 
-fn fetch_latest_release() -> Result<(String, String), String> {
-    let api_url = "https://api.github.com/repos/sidhantjohnaind/acer-display-center/releases/latest";
+fn is_safe_url_chars(url: &str) -> bool {
+    !url.is_empty()
+        && !url.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '"' | '\'' | '`' | '$' | '&' | '|' | '^' | '<' | '>' | ';')
+        })
+}
 
+fn is_valid_release_url(url: &str) -> bool {
+    url.starts_with("https://github.com/sidhantjohnaind/acer-display-center/")
+        && is_safe_url_chars(url)
+}
+
+fn is_valid_download_url(url: &str) -> bool {
+    (url.starts_with(REPO_RELEASE_DOWNLOAD_PREFIX) || url.starts_with(REPO_LATEST_DOWNLOAD_PREFIX))
+        && is_safe_url_chars(url)
+}
+
+fn expected_release_asset_names() -> Vec<&'static str> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        vec!["amctl-x86_64-unknown-linux-gnu", "amctl-linux-x86_64"]
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        vec!["amctl-aarch64-unknown-linux-gnu", "amctl-linux-arm64"]
+    }
+    #[cfg(all(target_os = "linux", target_arch = "riscv64"))]
+    {
+        vec!["amctl-riscv64gc-unknown-linux-gnu", "amctl-linux-riscv64"]
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let is_gui_bin = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+            .map(|n| n.contains("acer_display_center"))
+            .unwrap_or(false);
+        if is_gui_bin {
+            vec!["acer_display_center-macos-arm64", "amctl-aarch64-apple-darwin", "amctl-macos-arm64"]
+        } else {
+            vec!["amctl-aarch64-apple-darwin", "amctl-macos-arm64"]
+        }
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        let is_gui_bin = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+            .map(|n| n.contains("acer_display_center"))
+            .unwrap_or(false);
+        if is_gui_bin {
+            vec!["acer_display_center-macos-x86_64", "amctl-x86_64-apple-darwin", "amctl-macos-x86_64"]
+        } else {
+            vec!["amctl-x86_64-apple-darwin", "amctl-macos-x86_64"]
+        }
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        let is_gui_bin = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+            .map(|n| n.contains("acer_display_center"))
+            .unwrap_or(false);
+        if is_gui_bin {
+            vec!["acer_display_center-x86_64-pc-windows-msvc.exe", "amctl-x86_64-pc-windows-msvc.exe"]
+        } else {
+            vec!["amctl-x86_64-pc-windows-msvc.exe"]
+        }
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")),
+        all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64")),
+        all(windows, target_arch = "x86_64"),
+    )))]
+    {
+        Vec::new()
+    }
+}
+
+fn fetch_latest_release() -> Result<(String, String, Option<String>, String), String> {
     #[cfg(windows)]
     let raw = {
         use std::os::windows::process::CommandExt;
         let out = std::process::Command::new("curl.exe")
-            .args(&["-fsSL", "-H", "User-Agent: acer-display-center", api_url])
+            .args([
+                "-fsSL",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--max-time",
+                "10",
+                "--max-filesize",
+                "1048576",
+                "-H",
+                "User-Agent: acer-display-center",
+                REPO_RELEASES_API,
+            ])
             .creation_flags(0x08000000)
             .output();
         match out {
             Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
             _ => {
-                let ps = format!(
-                    "(Invoke-WebRequest -UseBasicParsing -Uri '{api_url}' -Headers @{{'User-Agent'='acer-display-center'}}).Content"
-                );
                 let ps_out = std::process::Command::new("powershell")
-                    .args(&["-NoProfile", "-Command", &ps])
+                    .args([
+                        "-NoProfile",
+                        "-Command",
+                        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; (Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 -Uri $env:AMCTL_API_URL -Headers @{'User-Agent'='acer-display-center'}).Content",
+                    ])
+                    .env("AMCTL_API_URL", REPO_RELEASES_API)
                     .creation_flags(0x08000000)
                     .output()
                     .map_err(|e| format!("Network error: {e}"))?;
@@ -808,11 +945,30 @@ fn fetch_latest_release() -> Result<(String, String), String> {
     #[cfg(not(windows))]
     let raw = {
         let out = std::process::Command::new("curl")
-            .args(&["-fsSL", "-H", "User-Agent: acer-display-center", api_url])
+            .args([
+                "-fsSL",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--max-time",
+                "10",
+                "--max-filesize",
+                "1048576",
+                "-H",
+                "User-Agent: acer-display-center",
+                REPO_RELEASES_API,
+            ])
             .output()
             .map_err(|e| format!("Failed to run curl: {e}"))?;
         if !out.status.success() {
-            return Err("Failed to reach GitHub Releases".into());
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let msg = stderr.trim();
+            return Err(if msg.is_empty() {
+                "Failed to reach GitHub Releases".into()
+            } else {
+                msg.to_string()
+            });
         }
         String::from_utf8_lossy(&out.stdout).to_string()
     };
@@ -825,23 +981,404 @@ fn fetch_latest_release() -> Result<(String, String), String> {
         .to_string();
     let html_url = v["html_url"]
         .as_str()
-        .unwrap_or("https://github.com/sidhantjohnaind/acer-display-center/releases/latest")
+        .filter(|u| is_valid_release_url(u))
+        .unwrap_or(REPO_RELEASES_PAGE)
         .to_string();
-    Ok((tag, html_url))
+
+    let candidates = expected_release_asset_names();
+    let mut asset_url: Option<String> = None;
+    if let Some(assets) = v["assets"].as_array() {
+        'outer: for wanted in &candidates {
+            for asset in assets {
+                if asset["name"].as_str() == Some(*wanted) {
+                    if let Some(dl) = asset["browser_download_url"].as_str() {
+                        if is_valid_download_url(dl) {
+                            asset_url = Some(dl.to_string());
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if asset_url.is_none() {
+        if let Some(first_name) = candidates.first() {
+            let fallback = format!("{REPO_RELEASE_DOWNLOAD_PREFIX}{tag}/{first_name}");
+            if is_valid_download_url(&fallback) {
+                asset_url = Some(fallback);
+            }
+        }
+    }
+
+    let raw_notes = v["body"].as_str().unwrap_or("").trim();
+    let notes = if raw_notes.chars().count() > 600 {
+        let mut s: String = raw_notes.chars().take(600).collect();
+        s.push('…');
+        s
+    } else {
+        raw_notes.to_string()
+    };
+
+    Ok((tag, html_url, asset_url, notes))
 }
 
-fn open_release_url(url: &str) {
+fn verify_downloaded_binary(path: &std::path::Path) -> Result<(), String> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path).map_err(|e| format!("Failed to stat download: {e}"))?;
+    if meta.len() < 64 * 1024 {
+        return Err(format!(
+            "Downloaded file is unexpectedly small ({} bytes); aborting install.",
+            meta.len()
+        ));
+    }
+    let mut f = std::fs::File::open(path).map_err(|e| format!("Failed to open download: {e}"))?;
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic)
+        .map_err(|e| format!("Failed to read download header: {e}"))?;
+
+    #[cfg(target_os = "linux")]
+    if magic != [0x7F, b'E', b'L', b'F'] {
+        return Err("Downloaded file is not a valid Linux ELF binary.".into());
+    }
+    #[cfg(windows)]
+    if magic[0] != b'M' || magic[1] != b'Z' {
+        return Err("Downloaded file is not a valid Windows executable.".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let valid_macho = matches!(
+            magic,
+            [0xFE, 0xED, 0xFA, 0xCF]
+                | [0xCF, 0xFA, 0xED, 0xFE]
+                | [0xCA, 0xFE, 0xBA, 0xBE]
+                | [0xBE, 0xBA, 0xFE, 0xCA]
+        );
+        if !valid_macho {
+            return Err("Downloaded file is not a valid macOS binary.".into());
+        }
+    }
+    Ok(())
+}
+
+fn download_url_to_file(url: &str, dest: &std::path::Path) -> Result<(), String> {
+    if !is_valid_download_url(url) {
+        return Err("Refusing to download from unverified URL.".into());
+    }
+
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("cmd")
-            .args(&["/C", "start", "", url])
+        let out = std::process::Command::new("curl.exe")
+            .args([
+                "-fsSL",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--tlsv1.2",
+                "--retry",
+                "3",
+                "--retry-delay",
+                "2",
+                "--max-time",
+                "120",
+                "-H",
+                "User-Agent: acer-display-center",
+                url,
+                "-o",
+            ])
+            .arg(dest)
             .creation_flags(0x08000000)
-            .spawn();
+            .output();
+        if let Ok(o) = out {
+            if o.status.success() {
+                return Ok(());
+            }
+        }
+        let ps_out = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -TimeoutSec 120 -Uri $env:AMCTL_DL_URL -OutFile $env:AMCTL_DL_DEST -Headers @{'User-Agent'='acer-display-center'}",
+            ])
+            .env("AMCTL_DL_URL", url)
+            .env("AMCTL_DL_DEST", dest)
+            .creation_flags(0x08000000)
+            .output()
+            .map_err(|e| format!("Download failed: {e}"))?;
+        if ps_out.status.success() {
+            Ok(())
+        } else {
+            let stderr = String::from_utf8_lossy(&ps_out.stderr);
+            Err(format!("Download failed: {}", stderr.trim()))
+        }
     }
+
     #[cfg(not(windows))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+        let out = std::process::Command::new("curl")
+            .args([
+                "-fsSL",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--tlsv1.2",
+                "--retry",
+                "3",
+                "--retry-delay",
+                "2",
+                "--max-time",
+                "120",
+                "-H",
+                "User-Agent: acer-display-center",
+                url,
+                "-o",
+            ])
+            .arg(dest)
+            .output()
+            .map_err(|e| format!("Failed to run curl: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            Err(format!("Download failed: {}", stderr.trim()))
+        }
+    }
+}
+
+#[cfg(unix)]
+fn install_binary_unix(src: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = target
+        .parent()
+        .ok_or_else(|| "Cannot determine installation directory.".to_string())?;
+    let staged = parent.join(format!(".acer_monitor_cli.update.{}", std::process::id()));
+
+    match std::fs::copy(src, &staged) {
+        Ok(_) => {
+            if let Err(e) = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)) {
+                let _ = std::fs::remove_file(&staged);
+                return Err(format!("Failed to chmod staged binary: {e}"));
+            }
+            if let Err(e) = std::fs::rename(&staged, target) {
+                let _ = std::fs::remove_file(&staged);
+                return Err(format!("Failed to replace '{}': {e}", target.display()));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            #[cfg(target_os = "linux")]
+            {
+                let has_pkexec = std::process::Command::new("which")
+                    .arg("pkexec")
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+                if has_pkexec {
+                    let status = std::process::Command::new("pkexec")
+                        .args([
+                            "sh",
+                            "-c",
+                            "install -m 755 \"$1\" \"$2\" && mv -fT \"$2\" \"$3\"",
+                            "_",
+                        ])
+                        .arg(src)
+                        .arg(&staged)
+                        .arg(target)
+                        .status()
+                        .map_err(|err| format!("Failed to invoke pkexec: {err}"))?;
+                    if status.success() {
+                        return Ok(());
+                    }
+                    return Err("Elevation cancelled or failed. Run install.sh in a terminal to update.".into());
+                }
+            }
+            Err(format!(
+                "No write permission for '{}' and pkexec is unavailable. Update via terminal.",
+                parent.display()
+            ))
+        }
+        Err(e) => Err(format!("Failed to stage update in '{}': {e}", parent.display())),
+    }
+}
+
+#[cfg(windows)]
+fn replace_running_exe_windows(src: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| "Cannot determine installation directory.".to_string())?;
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("amctl.exe");
+    let staged = parent.join(format!("{file_name}.new"));
+    let backup = parent.join(format!("{file_name}.old"));
+
+    std::fs::copy(src, &staged).map_err(|e| format!("Failed to stage update: {e}"))?;
+    let _ = std::fs::remove_file(&backup);
+
+    if target.exists() {
+        if let Err(e) = std::fs::rename(target, &backup) {
+            let _ = std::fs::remove_file(&staged);
+            return Err(format!("Failed to rotate existing executable: {e}"));
+        }
+    }
+
+    if let Err(e) = std::fs::rename(&staged, target) {
+        if backup.exists() {
+            let _ = std::fs::rename(&backup, target);
+        }
+        let _ = std::fs::remove_file(&staged);
+        return Err(format!("Failed to install updated executable: {e}"));
+    }
+
+    Ok(())
+}
+
+fn download_and_install_update(
+    version: &str,
+    url: &str,
+    asset_url: Option<&str>,
+    tx: &Sender<UpdateCheckState>,
+) -> Result<PathBuf, String> {
+    let dl_url = asset_url
+        .filter(|u| is_valid_download_url(u))
+        .ok_or_else(|| "No compatible release binary found for this OS/architecture.".to_string())?;
+
+    let _ = tx.send(UpdateCheckState::Installing {
+        version: version.to_string(),
+        url: url.to_string(),
+        asset_url: Some(dl_url.to_string()),
+        status: format!("Downloading {version}..."),
+    });
+
+    let tmp_dl = std::env::temp_dir().join(format!(
+        "amctl_update_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    ));
+
+    let dl_res = download_url_to_file(dl_url, &tmp_dl);
+    if let Err(e) = dl_res {
+        let _ = std::fs::remove_file(&tmp_dl);
+        return Err(e);
+    }
+    if let Err(e) = verify_downloaded_binary(&tmp_dl) {
+        let _ = std::fs::remove_file(&tmp_dl);
+        return Err(e);
+    }
+
+    let _ = tx.send(UpdateCheckState::Installing {
+        version: version.to_string(),
+        url: url.to_string(),
+        asset_url: Some(dl_url.to_string()),
+        status: "Installing update...".to_string(),
+    });
+
+    let target = std::env::current_exe()
+        .map_err(|e| format!("Failed to locate current executable: {e}"))?;
+
+    #[cfg(unix)]
+    let install_res = install_binary_unix(&tmp_dl, &target);
+
+    #[cfg(windows)]
+    let install_res = {
+        let res = replace_running_exe_windows(&tmp_dl, &target);
+        if res.is_ok() {
+            if let Some(dir) = target.parent() {
+                for sibling in ["amctl.exe", "acer_monitor_cli.exe", "acer_display_center.exe"] {
+                    let sib_path = dir.join(sibling);
+                    if sib_path != target && sib_path.exists() {
+                        let sib_name = sibling;
+                        let same_kind = (sib_name.contains("display_center"))
+                            == target
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .map(|n| n.contains("display_center"))
+                                .unwrap_or(false);
+                        if same_kind {
+                            let _ = replace_running_exe_windows(&tmp_dl, &sib_path);
+                        }
+                    }
+                }
+            }
+        }
+        res
+    };
+
+    let _ = std::fs::remove_file(&tmp_dl);
+    install_res?;
+    Ok(target)
+}
+
+fn restart_into_updated(installed_path: &std::path::Path) {
+    #[cfg(target_os = "linux")]
+    {
+        let service_active = std::process::Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", "acer-display-center.service"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if service_active {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "restart", "acer-display-center.service"])
+                .status();
+        }
+    }
+
+    let mut cmd = std::process::Command::new(installed_path);
+    cmd.arg("gui");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    if let Ok(mut child) = cmd.spawn() {
+        #[cfg(unix)]
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        #[cfg(windows)]
+        let _ = child;
+    }
+}
+
+fn open_release_url(url: &str) {
+    let safe_url = if is_valid_release_url(url) {
+        url
+    } else {
+        REPO_RELEASES_PAGE
+    };
+
+    #[cfg(windows)]
+    unsafe {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: isize,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        let op: Vec<u16> = std::ffi::OsStr::new("open").encode_wide().chain(Some(0)).collect();
+        let target: Vec<u16> = std::ffi::OsStr::new(safe_url).encode_wide().chain(Some(0)).collect();
+        ShellExecuteW(0, op.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), 1 /* SW_SHOWNORMAL */);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(safe_url).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").args(["--", safe_url]).spawn();
     }
 }
 
@@ -883,7 +1420,7 @@ impl AcerQuickSettingsApp {
         {
             // Activate window immediately, enforce top-right position, and set UTILITY window type
             std::thread::spawn(|| {
-                let target_pos = get_tray_popup_pos(440.0, 690.0);
+                let target_pos = get_tray_popup_pos(480.0, 700.0);
                 for _ in 0..25 {
                     std::thread::sleep(Duration::from_millis(40));
                     if let Ok(output) = std::process::Command::new("xdotool")
@@ -957,7 +1494,7 @@ impl AcerQuickSettingsApp {
 
                 let first_arg = args.first().cloned().unwrap_or_default();
                 let is_report_cmd = matches!(first_arg.as_str(), "diag" | "energy" | "edid" | "caps" | "info" | "scan");
-                let is_mode_change_cmd = matches!(first_arg.as_str(), "preset" | "hdr" | "reset" | "od" | "bluelight" | "colortemp" | "gamma" | "colorspace" | "input" | "sdr" | "brightness" | "contrast" | "gain" | "rgb" | "red" | "green" | "blue");
+                let is_mode_change_cmd = matches!(first_arg.as_str(), "preset" | "hdr" | "reset" | "od" | "bluelight" | "colortemp" | "gamma" | "colorspace" | "input" | "sdr" | "brightness" | "contrast" | "gain" | "rgb" | "red" | "green" | "blue" | "sync" | "bb" | "blackboost" | "aim" | "refreshnum" | "mute");
 
                 match crate::cli::dispatch_command(args) {
                     Ok(output) => {
@@ -1000,16 +1537,20 @@ impl AcerQuickSettingsApp {
             }
         });
 
-        // Fast background hardware probe (0ms UI startup lag!)
+        // Fast background hardware probe (uses shared atomic monitor index)
+        let selected_monitor_idx_shared = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(selected_monitor_idx));
         let tx_state_periodic = tx_state.clone();
-        let init_mon_idx = selected_monitor_idx;
+        let mon_idx_periodic = std::sync::Arc::clone(&selected_monitor_idx_shared);
+        let has_mons = !available_monitors.is_empty();
         std::thread::spawn(move || {
-            let first_update = probe_hardware_state(Some(init_mon_idx));
+            let cur_idx = mon_idx_periodic.load(std::sync::atomic::Ordering::SeqCst);
+            let first_update = probe_hardware_state(if has_mons { Some(cur_idx) } else { None });
             let _ = tx_state_periodic.send(first_update);
 
             loop {
                 std::thread::sleep(Duration::from_secs(10));
-                let update = probe_hardware_state(Some(init_mon_idx));
+                let idx = mon_idx_periodic.load(std::sync::atomic::Ordering::SeqCst);
+                let update = probe_hardware_state(if has_mons { Some(idx) } else { None });
                 if tx_state_periodic.send(update).is_err() {
                     break;
                 }
@@ -1086,15 +1627,17 @@ impl AcerQuickSettingsApp {
             last_user_rg_edit: past,
             last_user_gg_edit: past,
             last_user_bg_edit: past,
+            last_user_misc_edit: past,
             created_at: Instant::now(),
             last_frame_instant: Instant::now(),
             has_been_focused: false,
-            is_pinned: false,
+            is_pinned: settings.is_pinned,
             low_gpu_mode,
             detected_refresh_rate,
             report_modal: None,
             rx_report,
             update_state: UpdateCheckState::Idle,
+            show_update_modal: false,
             tx_update,
             rx_update,
             app_rules_config: crate::app_rules::AppRulesConfig::load(),
@@ -1113,6 +1656,7 @@ impl AcerQuickSettingsApp {
             base_pixels_per_point,
             available_monitors,
             selected_monitor_idx,
+            selected_monitor_idx_shared,
             active_app_rule: crate::app_rules::ActiveAppRuleStatus::load(),
             last_active_rule_check: Instant::now(),
         }
@@ -1123,6 +1667,7 @@ impl AcerQuickSettingsApp {
             theme: self.theme,
             unified_hdr_bridge: self.unified_hdr_bridge,
             low_gpu_mode: self.low_gpu_mode,
+            is_pinned: self.is_pinned,
             hdr_exit_preset: self.hdr_exit_preset.clone(),
             ui_scale: self.ui_scale,
             last_state: CachedMonitorState {
@@ -1151,13 +1696,22 @@ impl AcerQuickSettingsApp {
 
     fn send_cmd(&mut self, args: &[&str]) {
         let first_arg = args.first().copied().unwrap_or_default();
-        let is_sync_trigger = matches!(first_arg, "preset" | "hdr" | "reset" | "od" | "bluelight" | "colortemp" | "gamma" | "colorspace" | "input" | "sync" | "brightness" | "contrast" | "sdr" | "gain" | "rgb" | "red" | "green" | "blue");
+        let is_blocking_sync = matches!(first_arg, "preset" | "hdr" | "reset" | "sync");
+        let is_sync_trigger = is_blocking_sync
+            || matches!(
+                first_arg,
+                "od" | "bluelight" | "colortemp" | "gamma" | "colorspace" | "input"
+                    | "brightness" | "contrast" | "sdr" | "gain" | "rgb" | "red"
+                    | "green" | "blue" | "bb" | "blackboost" | "aim" | "refreshnum" | "mute"
+            );
         let id = if is_sync_trigger {
             self.sync_counter += 1;
             let cur_id = self.sync_counter;
             self.pending_sync_id = Some(cur_id);
-            self.is_syncing = true;
-            self.sync_started_at = Some(Instant::now());
+            if is_blocking_sync {
+                self.is_syncing = true;
+                self.sync_started_at = Some(Instant::now());
+            }
             Some(cur_id)
         } else {
             None
@@ -1165,7 +1719,11 @@ impl AcerQuickSettingsApp {
         let mut vec: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         let supports_spec = matches!(
             first_arg,
-            "brightness" | "contrast" | "volume" | "preset" | "input" | "od" | "blackboost" | "bluelight" | "colortemp" | "gamma" | "colorspace" | "unlock" | "keylock" | "power" | "diag" | "energy" | "reset"
+            "brightness" | "contrast" | "volume" | "mute" | "preset" | "input"
+                | "od" | "blackboost" | "bb" | "aim" | "refreshnum" | "bluelight"
+                | "colortemp" | "gamma" | "colorspace" | "unlock" | "keylock"
+                | "power" | "diag" | "energy" | "reset" | "gain" | "rgb" | "red"
+                | "green" | "blue" | "sync"
         );
         if supports_spec && self.available_monitors.len() > 1 {
             vec.push(self.selected_monitor_idx.to_string());
@@ -1190,6 +1748,10 @@ impl AcerQuickSettingsApp {
         self.last_user_v_edit = past;
         self.last_user_bb_edit = past;
         self.last_user_preset_edit = past;
+        self.last_user_rg_edit = past;
+        self.last_user_gg_edit = past;
+        self.last_user_bg_edit = past;
+        self.last_user_misc_edit = past;
         let target_mon = if self.available_monitors.is_empty() {
             None
         } else {
@@ -1197,26 +1759,89 @@ impl AcerQuickSettingsApp {
         };
         let _ = self.tx_cmd.send((vec!["refresh_state".into()], Some(id), target_mon));
     }
+
+    fn start_update_check(&mut self) {
+        self.update_state = UpdateCheckState::Checking {
+            started_at: Instant::now(),
+        };
+        self.show_toast("Checking for updates...");
+        let tx = self.tx_update.clone();
+        std::thread::spawn(move || {
+            let cur = env!("CARGO_PKG_VERSION");
+            match fetch_latest_release() {
+                Ok((tag, url, asset_url, notes)) => match (parse_semver(&tag), parse_semver(cur)) {
+                    (Some(remote_v), Some(local_v)) if remote_v > local_v => {
+                        let _ = tx.send(UpdateCheckState::Available {
+                            version: tag,
+                            url,
+                            asset_url,
+                            notes,
+                        });
+                    }
+                    (Some(_), _) => {
+                        let _ = tx.send(UpdateCheckState::UpToDate(cur.to_string()));
+                    }
+                    _ => {
+                        let _ = tx.send(UpdateCheckState::Error {
+                            message: format!("Unrecognized release tag '{tag}'"),
+                            version: None,
+                            url: Some(url),
+                            asset_url: None,
+                        });
+                    }
+                },
+                Err(e) => {
+                    let _ = tx.send(UpdateCheckState::Error {
+                        message: e,
+                        version: None,
+                        url: Some(REPO_RELEASES_PAGE.to_string()),
+                        asset_url: None,
+                    });
+                }
+            }
+        });
+    }
+
+    fn start_update_install(&mut self, version: String, url: String, asset_url: Option<String>) {
+        self.update_state = UpdateCheckState::Installing {
+            version: version.clone(),
+            url: url.clone(),
+            asset_url: asset_url.clone(),
+            status: format!("Starting download of {version}..."),
+        };
+        self.show_update_modal = true;
+        let tx = self.tx_update.clone();
+        std::thread::spawn(move || {
+            match download_and_install_update(&version, &url, asset_url.as_deref(), &tx) {
+                Ok(installed_path) => {
+                    let _ = tx.send(UpdateCheckState::Installed {
+                        version,
+                        installed_path,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(UpdateCheckState::Error {
+                        message: e,
+                        version: Some(version),
+                        url: Some(url),
+                        asset_url,
+                    });
+                }
+            }
+        });
+    }
 }
 
 impl eframe::App for AcerQuickSettingsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Frame rate limiter:
-        // - Low GPU Mode ON: strictly capped to 30 FPS (~33.3ms) for ultra-low resource usage
-        // - Low GPU Mode OFF: runs at full native monitor refresh rate (e.g. 180 Hz)
+        // Non-blocking repaint cadence (never sleep on the UI thread)
         if self.low_gpu_mode {
-            const TARGET_FRAME_DURATION: Duration = Duration::from_millis(33);
-            let elapsed = self.last_frame_instant.elapsed();
-            if elapsed < TARGET_FRAME_DURATION {
-                std::thread::sleep(TARGET_FRAME_DURATION - elapsed);
-            }
-            self.last_frame_instant = Instant::now();
-            ctx.request_repaint_after(TARGET_FRAME_DURATION);
+            ctx.request_repaint_after(Duration::from_millis(33));
         } else {
-            self.last_frame_instant = Instant::now();
             let frame_ms = (1000 / self.detected_refresh_rate.max(60)).max(1) as u64;
             ctx.request_repaint_after(Duration::from_millis(frame_ms));
         }
+        self.last_frame_instant = Instant::now();
 
         // Track when window actually gains focus
         if ctx.input(|i| i.viewport().focused == Some(true)) {
@@ -1231,8 +1856,13 @@ impl eframe::App for AcerQuickSettingsApp {
 
         // 1. Dismiss on Escape Key
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.show_app_rules_window {
+            if self.show_update_modal {
+                if !matches!(self.update_state, UpdateCheckState::Installing { .. }) {
+                    self.show_update_modal = false;
+                }
+            } else if self.show_app_rules_window {
                 self.show_app_rules_window = false;
+                self.browsing_exe = false;
             } else if self.editing_hotkeys {
                 self.editing_hotkeys = false;
             } else {
@@ -1242,7 +1872,7 @@ impl eframe::App for AcerQuickSettingsApp {
         }
 
         // 2. Auto-dismiss on outside click / focus loss ONLY if not pinned, no popup/dialog open, has been focused, and after 1500ms grace period
-        if !self.is_pinned && !self.show_app_rules_window && !self.editing_hotkeys && !self.browsing_exe && self.has_been_focused && self.created_at.elapsed() > Duration::from_millis(1500) {
+        if !self.is_pinned && !self.show_update_modal && !self.show_app_rules_window && !self.editing_hotkeys && !self.browsing_exe && self.has_been_focused && self.created_at.elapsed() > Duration::from_millis(1500) {
             let lost_focus = ctx.input(|i| i.viewport().focused == Some(false));
             if lost_focus {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1262,19 +1892,21 @@ impl eframe::App for AcerQuickSettingsApp {
                 if l_down || r_down {
                     unsafe {
                         let mut pt: POINT = std::mem::zeroed();
-                        GetCursorPos(&mut pt);
-                        let title: Vec<u16> = std::ffi::OsStr::new("Acer Display Center")
-                            .encode_wide()
-                            .chain(Some(0))
-                            .collect();
-                        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-                        if hwnd != 0 as _ {
-                            let mut rect: RECT = std::mem::zeroed();
-                            GetWindowRect(hwnd, &mut rect);
-                            let inside_gui = pt.x >= rect.left && pt.x <= rect.right && pt.y >= rect.top && pt.y <= rect.bottom;
-                            if !inside_gui {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                return;
+                        if GetCursorPos(&mut pt) != 0 {
+                            let title: Vec<u16> = std::ffi::OsStr::new("Acer Display Center")
+                                .encode_wide()
+                                .chain(Some(0))
+                                .collect();
+                            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+                            if hwnd != 0 as _ {
+                                let mut rect: RECT = std::mem::zeroed();
+                                if GetWindowRect(hwnd, &mut rect) != 0 {
+                                    let inside_gui = pt.x >= rect.left && pt.x <= rect.right && pt.y >= rect.top && pt.y <= rect.bottom;
+                                    if !inside_gui {
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                        return;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1297,17 +1929,39 @@ impl eframe::App for AcerQuickSettingsApp {
                 UpdateCheckState::UpToDate(v) => self.show_toast(format!("Up to date (v{v})")),
                 UpdateCheckState::Available { version, .. } => {
                     self.show_toast(format!("Update available: {version}!"));
+                    self.show_update_modal = true;
                 }
-                UpdateCheckState::Error(e) => self.show_toast(format!("Update check failed: {e}")),
+                UpdateCheckState::Installed { version, .. } => {
+                    self.show_toast(format!("Installed {version}! Restart to apply."));
+                    self.show_update_modal = true;
+                }
+                UpdateCheckState::Error { message, .. } => {
+                    self.show_toast(format!("Update failed: {message}"));
+                }
                 _ => {}
             }
             self.update_state = st;
         }
 
+        // Timeout stuck update checks after 20s so spinner never hangs forever
+        if let UpdateCheckState::Checking { started_at } = &self.update_state {
+            if started_at.elapsed() > Duration::from_secs(20) {
+                self.update_state = UpdateCheckState::Error {
+                    message: "Update check timed out".to_string(),
+                    version: None,
+                    url: Some(REPO_RELEASES_PAGE.to_string()),
+                    asset_url: None,
+                };
+                self.show_toast("Update check timed out");
+            }
+        }
+
         while let Ok(maybe_path) = self.rx_browse_exe.try_recv() {
             self.browsing_exe = false;
-            if let Some(path) = maybe_path {
-                self.app_rule_exe_input = path;
+            if self.show_app_rules_window {
+                if let Some(path) = maybe_path {
+                    self.app_rule_exe_input = path;
+                }
             }
         }
 
@@ -1321,63 +1975,105 @@ impl eframe::App for AcerQuickSettingsApp {
             if t.elapsed() > Duration::from_secs(6) {
                 self.is_syncing = false;
                 self.sync_started_at = None;
+                self.pending_sync_id = None;
             }
         }
 
         let mut had_state_change = false;
         while let Ok(st) = self.rx_state.try_recv() {
-            had_state_change = true;
-            let is_sync_reply = st.sync_id.is_some();
+            let is_current_sync_reply = match (st.sync_id, self.pending_sync_id) {
+                (Some(sid), Some(pid)) => sid == pid,
+                _ => false,
+            };
+            // Ignore stale sync replies from superseded commands
+            if st.sync_id.is_some() && !is_current_sync_reply {
+                continue;
+            }
+            let has_fields = st.brightness.is_some()
+                || st.contrast.is_some()
+                || st.volume.is_some()
+                || st.is_muted.is_some()
+                || st.black_boost.is_some()
+                || st.is_hdr_active.is_some()
+                || st.selected_preset.is_some()
+                || st.overdrive.is_some()
+                || st.blue_light.is_some()
+                || st.color_temp.is_some()
+                || st.gamma.is_some()
+                || st.color_space.is_some()
+                || st.input.is_some()
+                || st.monitor_name.is_some()
+                || st.red_gain.is_some()
+                || st.green_gain.is_some()
+                || st.blue_gain.is_some();
+            if has_fields {
+                had_state_change = true;
+            }
+            let misc_ok = is_current_sync_reply || now.duration_since(self.last_user_misc_edit) > Duration::from_millis(600);
             if let Some(b) = st.brightness {
-                if (is_sync_reply || now.duration_since(self.last_user_b_edit) > Duration::from_millis(600)) && self.last_b_change.is_none() {
+                if (is_current_sync_reply || now.duration_since(self.last_user_b_edit) > Duration::from_millis(600)) && self.last_b_change.is_none() {
                     self.brightness = b;
                 }
             }
             if let Some(c) = st.contrast {
-                if (is_sync_reply || now.duration_since(self.last_user_c_edit) > Duration::from_millis(600)) && self.last_c_change.is_none() {
+                if (is_current_sync_reply || now.duration_since(self.last_user_c_edit) > Duration::from_millis(600)) && self.last_c_change.is_none() {
                     self.contrast = c;
                 }
             }
             if let Some(v) = st.volume {
-                if (is_sync_reply || now.duration_since(self.last_user_v_edit) > Duration::from_millis(600)) && self.last_v_change.is_none() {
+                if (is_current_sync_reply || now.duration_since(self.last_user_v_edit) > Duration::from_millis(600)) && self.last_v_change.is_none() {
                     self.volume = v;
                 }
             }
-            if let Some(m) = st.is_muted { self.is_muted = m; }
+            if let Some(m) = st.is_muted {
+                if misc_ok { self.is_muted = m; }
+            }
             if let Some(bb) = st.black_boost {
-                if (is_sync_reply || now.duration_since(self.last_user_bb_edit) > Duration::from_millis(600)) && self.last_bb_change.is_none() {
+                if (is_current_sync_reply || now.duration_since(self.last_user_bb_edit) > Duration::from_millis(600)) && self.last_bb_change.is_none() {
                     self.black_boost = bb;
                 }
             }
             if let Some(hdr) = st.is_hdr_active {
-                if is_sync_reply || now.duration_since(self.last_user_preset_edit) > Duration::from_millis(600) {
+                if is_current_sync_reply || now.duration_since(self.last_user_preset_edit) > Duration::from_millis(600) {
                     self.is_hdr_active = hdr;
                 }
             }
             if let Some(p) = st.selected_preset {
-                if is_sync_reply || now.duration_since(self.last_user_preset_edit) > Duration::from_millis(600) {
+                if is_current_sync_reply || now.duration_since(self.last_user_preset_edit) > Duration::from_millis(600) {
                     self.selected_preset = p;
                 }
             }
-            if let Some(od) = st.overdrive { self.overdrive = od; }
-            if let Some(bl) = st.blue_light { self.blue_light = bl; }
-            if let Some(ct) = st.color_temp { self.color_temp = ct; }
-            if let Some(gm) = st.gamma { self.gamma = gm; }
-            if let Some(cs) = st.color_space { self.color_space = cs; }
-            if let Some(inp) = st.input { self.selected_input = inp; }
+            if let Some(od) = st.overdrive {
+                if misc_ok { self.overdrive = od; }
+            }
+            if let Some(bl) = st.blue_light {
+                if misc_ok { self.blue_light = bl; }
+            }
+            if let Some(ct) = st.color_temp {
+                if misc_ok { self.color_temp = ct; }
+            }
+            if let Some(gm) = st.gamma {
+                if misc_ok { self.gamma = gm; }
+            }
+            if let Some(cs) = st.color_space {
+                if misc_ok { self.color_space = cs; }
+            }
+            if let Some(inp) = st.input {
+                if misc_ok { self.selected_input = inp; }
+            }
             if let Some(name) = st.monitor_name { self.monitor_name = name; }
             if let Some(r) = st.red_gain {
-                if (is_sync_reply || now.duration_since(self.last_user_rg_edit) > Duration::from_millis(600)) && self.last_rg_change.is_none() {
+                if (is_current_sync_reply || now.duration_since(self.last_user_rg_edit) > Duration::from_millis(600)) && self.last_rg_change.is_none() {
                     self.red_gain = r;
                 }
             }
             if let Some(g) = st.green_gain {
-                if (is_sync_reply || now.duration_since(self.last_user_gg_edit) > Duration::from_millis(600)) && self.last_gg_change.is_none() {
+                if (is_current_sync_reply || now.duration_since(self.last_user_gg_edit) > Duration::from_millis(600)) && self.last_gg_change.is_none() {
                     self.green_gain = g;
                 }
             }
             if let Some(b) = st.blue_gain {
-                if (is_sync_reply || now.duration_since(self.last_user_bg_edit) > Duration::from_millis(600)) && self.last_bg_change.is_none() {
+                if (is_current_sync_reply || now.duration_since(self.last_user_bg_edit) > Duration::from_millis(600)) && self.last_bg_change.is_none() {
                     self.blue_gain = b;
                 }
             }
@@ -1385,16 +2081,15 @@ impl eframe::App for AcerQuickSettingsApp {
                 self.available_monitors = mons;
                 if self.selected_monitor_idx >= self.available_monitors.len() && !self.available_monitors.is_empty() {
                     self.selected_monitor_idx = 0;
+                    self.selected_monitor_idx_shared.store(0, std::sync::atomic::Ordering::SeqCst);
                 }
             }
             if let Some(stat) = st.status { self.status_text = stat; }
 
-            // Clear is_syncing only AFTER applying the state
-            if let Some(id) = st.sync_id {
-                if self.pending_sync_id == Some(id) || self.pending_sync_id.map(|p| id >= p).unwrap_or(false) {
-                    self.is_syncing = false;
-                    self.pending_sync_id = None;
-                }
+            // Clear is_syncing only AFTER applying the matching reply
+            if is_current_sync_reply {
+                self.is_syncing = false;
+                self.pending_sync_id = None;
             }
         }
 
@@ -1520,6 +2215,7 @@ impl eframe::App for AcerQuickSettingsApp {
                                 .min_size(Vec2::new(60.0, 20.0)),
                         ).on_hover_text("Click to switch controlled monitor").clicked() && !is_animating_sync {
                             self.selected_monitor_idx = (self.selected_monitor_idx + 1) % self.available_monitors.len();
+                            self.selected_monitor_idx_shared.store(self.selected_monitor_idx, std::sync::atomic::Ordering::SeqCst);
                             let name = self.available_monitors[self.selected_monitor_idx].clone();
                             self.monitor_name = name.clone();
                             self.show_toast(format!("Switched to {name}"));
@@ -1585,41 +2281,52 @@ impl eframe::App for AcerQuickSettingsApp {
                             }
                         }
 
-                        // 1b. Check for Updates Icon Button [ ⬇ ] / [ ⬆ ]
+                        // 1b. Check / Install Updates Icon Button [ ⬇ ] / [ ⬆ ]
                         let (upd_rect, upd_resp) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), egui::Sense::click());
                         let is_upd_hov = upd_resp.hovered();
                         let cur_ver = env!("CARGO_PKG_VERSION");
-                        let (upd_icon, upd_bg, upd_stroke, upd_col, upd_tip) = match &self.update_state {
+                        let (upd_bg, upd_stroke, upd_col, upd_tip) = match &self.update_state {
                             UpdateCheckState::Available { version, .. } => (
-                                "⬆",
                                 if is_upd_hov { Color32::from_rgb(20, 60, 44) } else { Color32::from_rgb(16, 44, 34) },
                                 Stroke::new(1.0, Color32::from_rgb(16, 185, 129)),
                                 Color32::from_rgb(52, 211, 153),
-                                format!("Update available: {version} — Click to open release"),
+                                format!("Update available: {version} — Click to install (right-click to recheck)"),
                             ),
-                            UpdateCheckState::Checking => (
-                                "⏳",
+                            UpdateCheckState::Checking { .. } => (
                                 Color32::from_rgb(22, 25, 34),
                                 Stroke::new(1.0, accent),
                                 accent,
                                 "Checking GitHub Releases...".to_string(),
                             ),
+                            UpdateCheckState::Installing { status, .. } => (
+                                Color32::from_rgb(16, 44, 34),
+                                Stroke::new(1.0, Color32::from_rgb(16, 185, 129)),
+                                Color32::from_rgb(52, 211, 153),
+                                format!("{status} — Click to view progress"),
+                            ),
+                            UpdateCheckState::Installed { version, .. } => (
+                                if is_upd_hov { Color32::from_rgb(20, 60, 44) } else { Color32::from_rgb(16, 44, 34) },
+                                Stroke::new(1.0, Color32::from_rgb(74, 222, 128)),
+                                Color32::from_rgb(74, 222, 128),
+                                format!("Installed {version} — Click to restart"),
+                            ),
                             UpdateCheckState::UpToDate(v) => (
-                                "✓",
                                 if is_upd_hov { Color32::from_rgb(28, 34, 48) } else { Color32::from_rgb(22, 25, 34) },
                                 Stroke::new(1.0, if is_upd_hov { accent } else { Color32::from_rgb(38, 44, 58) }),
                                 Color32::from_rgb(74, 222, 128),
                                 format!("Up to date (v{v}) — Click to recheck"),
                             ),
-                            UpdateCheckState::Error(e) => (
-                                "⬇",
+                            UpdateCheckState::Error { message, version, .. } => (
                                 if is_upd_hov { Color32::from_rgb(28, 34, 48) } else { Color32::from_rgb(22, 25, 34) },
                                 Stroke::new(1.0, if is_upd_hov { accent } else { Color32::from_rgb(38, 44, 58) }),
                                 Color32::from_rgb(248, 113, 113),
-                                format!("Update check failed ({e}) — Click to retry"),
+                                if version.is_some() {
+                                    format!("Update failed ({message}) — Click to retry")
+                                } else {
+                                    format!("Update check failed ({message}) — Click to retry")
+                                },
                             ),
                             UpdateCheckState::Idle => (
-                                "⬇",
                                 if is_upd_hov { Color32::from_rgb(28, 34, 48) } else { Color32::from_rgb(22, 25, 34) },
                                 Stroke::new(1.0, if is_upd_hov { accent } else { Color32::from_rgb(38, 44, 58) }),
                                 if is_upd_hov { Color32::WHITE } else { Color32::from_rgb(148, 163, 184) },
@@ -1631,67 +2338,56 @@ impl eframe::App for AcerQuickSettingsApp {
                         let c = upd_rect.center();
                         let stroke_ico = Stroke::new(1.6, upd_col);
                         match &self.update_state {
-                            UpdateCheckState::UpToDate(_) => {
-                                // Crisp vector checkmark
+                            UpdateCheckState::UpToDate(_) | UpdateCheckState::Installed { .. } => {
                                 let p1 = c + Vec2::new(-4.0, 0.2);
                                 let p2 = c + Vec2::new(-1.0, 3.2);
                                 let p3 = c + Vec2::new(4.5, -3.2);
                                 ui.painter().line_segment([p1, p2], stroke_ico);
                                 ui.painter().line_segment([p2, p3], stroke_ico);
                             }
-                            UpdateCheckState::Checking => {
-                                // Spinning indicator
+                            UpdateCheckState::Checking { .. } | UpdateCheckState::Installing { .. } => {
                                 let angle = (ui.input(|i| i.time) * 10.0) as f32;
                                 let r = 4.5;
                                 ui.painter().circle_stroke(
                                     c,
                                     r,
-                                    Stroke::new(1.2, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 80)),
+                                    Stroke::new(1.2, Color32::from_rgba_unmultiplied(upd_col.r(), upd_col.g(), upd_col.b(), 80)),
                                 );
                                 let p1 = c + Vec2::new(angle.cos() * r, angle.sin() * r);
                                 ui.painter().circle_filled(p1, 1.8, upd_col);
                             }
                             UpdateCheckState::Available { .. } => {
-                                // Upward arrow for available update
                                 ui.painter().line_segment([c + Vec2::new(0.0, 4.5), c + Vec2::new(0.0, -4.0)], stroke_ico);
                                 ui.painter().line_segment([c + Vec2::new(-3.5, -0.5), c + Vec2::new(0.0, -4.0)], stroke_ico);
                                 ui.painter().line_segment([c + Vec2::new(3.5, -0.5), c + Vec2::new(0.0, -4.0)], stroke_ico);
                             }
                             _ => {
-                                // Downward download/check arrow + tray bar
                                 ui.painter().line_segment([c + Vec2::new(0.0, -4.5), c + Vec2::new(0.0, 2.0)], stroke_ico);
                                 ui.painter().line_segment([c + Vec2::new(-3.2, -1.2), c + Vec2::new(0.0, 2.0)], stroke_ico);
                                 ui.painter().line_segment([c + Vec2::new(3.2, -1.2), c + Vec2::new(0.0, 2.0)], stroke_ico);
                                 ui.painter().line_segment([c + Vec2::new(-4.0, 4.5), c + Vec2::new(4.0, 4.5)], stroke_ico);
                             }
                         }
-                        let _ = upd_icon;
-                        if upd_resp.clicked() {
+                        if upd_resp.secondary_clicked()
+                            && !matches!(
+                                self.update_state,
+                                UpdateCheckState::Checking { .. } | UpdateCheckState::Installing { .. }
+                            )
+                        {
+                            self.start_update_check();
+                        } else if upd_resp.clicked() {
                             match &self.update_state {
-                                UpdateCheckState::Available { url, .. } => {
-                                    let url_owned = url.clone();
-                                    open_release_url(&url_owned);
+                                UpdateCheckState::Available { .. }
+                                | UpdateCheckState::Installing { .. }
+                                | UpdateCheckState::Installed { .. } => {
+                                    self.show_update_modal = true;
                                 }
-                                UpdateCheckState::Checking => {}
+                                UpdateCheckState::Error { version: Some(_), .. } => {
+                                    self.show_update_modal = true;
+                                }
+                                UpdateCheckState::Checking { .. } => {}
                                 _ => {
-                                    self.update_state = UpdateCheckState::Checking;
-                                    self.show_toast("Checking for updates...");
-                                    let tx = self.tx_update.clone();
-                                    std::thread::spawn(move || {
-                                        let cur = env!("CARGO_PKG_VERSION");
-                                        match fetch_latest_release() {
-                                            Ok((tag, url)) => {
-                                                if parse_semver(&tag) > parse_semver(cur) {
-                                                    let _ = tx.send(UpdateCheckState::Available { version: tag, url });
-                                                } else {
-                                                    let _ = tx.send(UpdateCheckState::UpToDate(cur.to_string()));
-                                                }
-                                            }
-                                            Err(e) => {
-                                                let _ = tx.send(UpdateCheckState::Error(e));
-                                            }
-                                        }
-                                    });
+                                    self.start_update_check();
                                 }
                             }
                         }
@@ -1755,22 +2451,26 @@ impl eframe::App for AcerQuickSettingsApp {
                     });
                 }).response.rect;
 
-                // Drag window when dragging header bar
-                if ui.rect_contains_pointer(header_rect) && ui.input(|i| i.pointer.primary_down()) {
+                // Drag window only when dragging empty header area (not stealing clicks on header buttons)
+                if ui.rect_contains_pointer(header_rect)
+                    && !ctx.is_using_pointer()
+                    && ui.input(|i| i.pointer.primary_down() && i.pointer.delta().length_sq() > 2.0)
+                {
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
 
                 ui.add_space(8.0);
 
-                // Interactive UI elements are disabled during sync so clicks cannot cause resets (Zero layout shift)
-                ui.add_enabled_ui(!is_animating_sync, |ui| {
-                    if let Some((title, report_body)) = self.report_modal.clone() {
-                        // Inline Report View inside CentralPanel (Zero window overflow)
+                // Keep report modal interactive even while a sync is running
+                if self.report_modal.is_some() {
+                    let mut close_report = false;
+                    let mut copied_report = false;
+                    if let Some((title, report_body)) = &self.report_modal {
                         ui.horizontal(|ui| {
                             let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), egui::Sense::hover());
                             ui.painter().circle_filled(dot_rect.center(), 3.0, accent);
                             ui.add_space(2.0);
-                            ui.label(egui::RichText::new(&title).strong().size(12.0).color(Color32::WHITE));
+                            ui.label(egui::RichText::new(title).strong().size(12.0).color(Color32::WHITE));
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.add(
@@ -1779,7 +2479,7 @@ impl eframe::App for AcerQuickSettingsApp {
                                         .rounding(Rounding::same(4.0))
                                         .min_size(Vec2::new(54.0, 22.0)),
                                 ).clicked() {
-                                    self.report_modal = None;
+                                    close_report = true;
                                 }
 
                                 if ui.add(
@@ -1790,7 +2490,7 @@ impl eframe::App for AcerQuickSettingsApp {
                                         .min_size(Vec2::new(48.0, 22.0)),
                                 ).clicked() {
                                     ui.output_mut(|o| o.copied_text = report_body.clone());
-                                    self.show_toast("Report copied to clipboard");
+                                    copied_report = true;
                                 }
                             });
                         });
@@ -1810,14 +2510,23 @@ impl eframe::App for AcerQuickSettingsApp {
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
                                         ui.label(
-                                            egui::RichText::new(&report_body)
+                                            egui::RichText::new(report_body)
                                                 .monospace()
                                                 .size(10.0)
                                                 .color(Color32::from_rgb(215, 225, 240)),
                                         );
                                     });
                             });
-                    } else {
+                    }
+                    if close_report {
+                        self.report_modal = None;
+                    }
+                    if copied_report {
+                        self.show_toast("Report copied to clipboard");
+                    }
+                } else {
+                    // Interactive dashboard controls disabled only during blocking mode-switch syncs
+                    ui.add_enabled_ui(!is_animating_sync, |ui| {
                         // Pro Studio Left Icon Rail + Main Dashboard Canvas
                         let body_h = (ui.available_height() - 42.0).max(200.0);
                         ui.horizontal_top(|ui| {
@@ -1975,10 +2684,11 @@ impl eframe::App for AcerQuickSettingsApp {
                                     });
                             });
                         });
-                    }
-                });
+                    });
+                }
 
                 // Floating Action Toast Capsule
+                let mut clear_toast = false;
                 if let Some((msg, created)) = &self.toast_message {
                     let elapsed = created.elapsed().as_secs_f32();
                     if elapsed < 2.2 {
@@ -2000,17 +2710,29 @@ impl eframe::App for AcerQuickSettingsApp {
                         let bg_color = Color32::from_rgba_unmultiplied(15, 19, 28, (246.0 * alpha) as u8);
                         let border_color = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (220.0 * alpha) as u8);
                         let text_color = Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * alpha) as u8);
+                        let display_msg = if msg.chars().count() > 56 {
+                            let mut s: String = msg.chars().take(55).collect();
+                            s.push('…');
+                            s
+                        } else {
+                            msg.clone()
+                        };
 
                         ui.painter().rect_filled(toast_rect, Rounding::same(8.0), bg_color);
                         ui.painter().rect_stroke(toast_rect, Rounding::same(8.0), Stroke::new(1.2_f32, border_color));
                         ui.painter().text(
                             toast_rect.center(),
                             egui::Align2::CENTER_CENTER,
-                            format!("{msg}"),
+                            display_msg,
                             egui::FontId::proportional(11.0),
                             text_color,
                         );
+                    } else {
+                        clear_toast = true;
                     }
+                }
+                if clear_toast {
+                    self.toast_message = None;
                 }
 
                 // Bottom Live Hardware Status Bar
@@ -2042,6 +2764,9 @@ impl eframe::App for AcerQuickSettingsApp {
                 });
             });
 
+        if self.show_update_modal {
+            self.render_update_modal(ctx, accent);
+        }
         if self.show_app_rules_window {
             self.render_app_rules_popup(ctx, accent);
         }
@@ -2463,6 +3188,8 @@ impl AcerQuickSettingsApp {
 
         if resp.clicked() {
             self.hotkeys_enabled = !self.hotkeys_enabled;
+            self.hotkey_config.enabled = self.hotkeys_enabled;
+            let _ = self.hotkey_config.save();
             self.send_cmd(&["hotkeys", if self.hotkeys_enabled { "on" } else { "off" }]);
             if self.hotkeys_enabled {
                 self.show_toast("Global Hotkeys Enabled");
@@ -2846,14 +3573,16 @@ impl AcerQuickSettingsApp {
                 let clean_label = label
                     .replace(['⚔', '⚡', '✨', '🌱', '🏁', '⚽', '🎨', '👤', ' '], "")
                     .to_ascii_lowercase();
-                let is_sel = self.selected_preset.eq_ignore_ascii_case(cmd)
-                    || self.selected_preset.eq_ignore_ascii_case(label)
-                    || clean_sel == cmd
-                    || clean_sel == clean_label
-                    || (clean_sel.contains("hdr") && cmd == "hdr")
-                    || (clean_sel.contains("eco") && cmd == "eco")
-                    || (clean_sel.contains("standard") && cmd == "standard")
-                    || (self.is_hdr_active && cmd == "hdr");
+                let is_sel = if self.is_hdr_active {
+                    cmd == "hdr"
+                } else {
+                    self.selected_preset.eq_ignore_ascii_case(cmd)
+                        || self.selected_preset.eq_ignore_ascii_case(label)
+                        || clean_sel == cmd
+                        || clean_sel == clean_label
+                        || (clean_sel.contains("eco") && cmd == "eco")
+                        || (clean_sel.contains("standard") && cmd == "standard")
+                };
                 let btn_id = egui::Id::new(format!("preset_btn_{cmd}"));
 
                 if Self::render_card_button(ui, btn_id, label, is_sel, Vec2::new(col_w, 26.0), preset_col).clicked() {
@@ -2882,17 +3611,21 @@ impl AcerQuickSettingsApp {
         ui.label(egui::RichText::new("🔌 Input Source").strong().size(10.5).color(self.theme.text_muted()));
         ui.add_space(2.0);
 
-        let inputs = [("🔌 DP", "dp"), ("📺 HDMI 1", "hdmi1"), ("📺 HDMI 2", "hdmi2"), ("🔄 AUTO", "auto"), ("⏭ NEXT", "next")];
+        let inputs = [("🔌 DP", "dp", "DP"), ("📺 HDMI 1", "hdmi1", "HDMI 1"), ("📺 HDMI 2", "hdmi2", "HDMI 2"), ("🔄 AUTO", "auto", "AUTO"), ("⏭ NEXT", "next", "")];
         let inp_w = (ui.available_width() - 16.0) / 5.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            for &(label, cmd) in &inputs {
-                let is_sel = self.selected_input.eq_ignore_ascii_case(cmd)
-                    || self.selected_input.eq_ignore_ascii_case(label);
+            for &(label, cmd, canonical) in &inputs {
+                let is_sel = !canonical.is_empty()
+                    && (self.selected_input.eq_ignore_ascii_case(cmd)
+                        || self.selected_input.eq_ignore_ascii_case(canonical));
                 let btn_id = egui::Id::new(format!("inp_btn_{cmd}"));
 
                 if Self::render_card_button(ui, btn_id, label, is_sel, Vec2::new(inp_w, 26.0), accent).clicked() {
-                    self.selected_input = label.into();
+                    if !canonical.is_empty() {
+                        self.selected_input = canonical.into();
+                        self.last_user_misc_edit = Instant::now();
+                    }
                     self.show_toast(format!("Input switched to {label}"));
                     self.send_cmd(&["input", cmd]);
                 }
@@ -3157,9 +3890,15 @@ impl AcerQuickSettingsApp {
                 if Self::render_card_button(ui, egui::Id::new(format!("game_pre_{cmd}")), lbl, is_sel, Vec2::new(gp_w, 28.0), col).clicked() {
                     self.selected_preset = lbl.to_string();
                     self.last_user_preset_edit = Instant::now();
+                    self.last_b_change = None;
+                    self.last_c_change = None;
                     self.is_hdr_active = false;
                     self.show_toast(format!("Switched to {lbl}"));
-                    self.send_cmd(&["preset", cmd]);
+                    if self.unified_hdr_bridge {
+                        self.send_cmd(&["preset", cmd, "--unified"]);
+                    } else {
+                        self.send_cmd(&["preset", cmd]);
+                    }
                     self.save_settings();
                 }
             }
@@ -3214,9 +3953,7 @@ impl AcerQuickSettingsApp {
     }
 
     fn render_color_tab(&mut self, ui: &mut egui::Ui, accent: Color32) {
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
+        ui.vertical(|ui| {
                 ui.label(egui::RichText::new("🌡  Color Temperature").strong().size(10.5).color(Color32::from_rgb(148, 163, 184)));
                 ui.add_space(2.0);
 
@@ -3360,12 +4097,16 @@ impl AcerQuickSettingsApp {
                                 .min_size(Vec2::new(75.0, 18.0)),
                         );
                         if reset_btn.clicked() {
+                            let now = Instant::now();
                             self.red_gain = 50;
                             self.green_gain = 50;
                             self.blue_gain = 50;
                             self.last_rg_change = None;
                             self.last_gg_change = None;
                             self.last_bg_change = None;
+                            self.last_user_rg_edit = now;
+                            self.last_user_gg_edit = now;
+                            self.last_user_bg_edit = now;
                             self.show_toast("Reset RGB Gain to 50 / 50 / 50");
                             self.send_cmd(&["gain", "reset"]);
                             self.save_settings();
@@ -3726,6 +4467,7 @@ impl AcerQuickSettingsApp {
                     if let Err(e) = self.hotkey_config.save() {
                         self.show_toast(format!("Save error: {e}"));
                     } else {
+                        self.hotkeys_enabled = self.hotkey_config.enabled;
                         self.show_toast("Shortcuts Saved & Applied!");
                         self.editing_hotkeys = false;
                     }
@@ -3746,6 +4488,7 @@ impl AcerQuickSettingsApp {
                     .clicked()
                 {
                     self.hotkey_config = crate::hotkeys::HotkeyConfig::default();
+                    self.hotkeys_enabled = self.hotkey_config.enabled;
                     let _ = self.hotkey_config.save();
                     self.show_toast("Restored Default Shortcuts");
                 }
@@ -4570,7 +5313,8 @@ impl AcerQuickSettingsApp {
                                                     }
 
                                                     let prev_exit = rule.on_exit.clone();
-                                                    egui::ComboBox::from_id_source(format!("rule_exit_{idx}"))
+                                                    let rule_id_key = rule.exe_name.clone();
+                                                    egui::ComboBox::from_id_source(format!("rule_exit_{rule_id_key}"))
                                                         .selected_text(egui::RichText::new(&rule.on_exit).size(12.0).color(Color32::from_rgb(200, 212, 230)))
                                                         .width(90.0)
                                                         .show_ui(ui, |ui| {
@@ -4584,7 +5328,7 @@ impl AcerQuickSettingsApp {
                                                     ui.label(egui::RichText::new("Exit:").size(12.0).color(Color32::from_rgb(148, 163, 184)));
 
                                                     let prev_mode = rule.mode.clone();
-                                                    egui::ComboBox::from_id_source(format!("rule_mode_{idx}"))
+                                                    egui::ComboBox::from_id_source(format!("rule_mode_{rule_id_key}"))
                                                         .selected_text(egui::RichText::new(&rule.mode).size(12.0).color(accent).strong())
                                                         .width(92.0)
                                                         .show_ui(ui, |ui| {
@@ -4609,7 +5353,7 @@ impl AcerQuickSettingsApp {
                                                     Some(v) => format!("{v}%"),
                                                 };
                                                 ui.label(egui::RichText::new("☀ Brightness:").size(11.5).color(Color32::from_rgb(140, 152, 172)));
-                                                egui::ComboBox::from_id_source(format!("rule_br_{idx}"))
+                                                egui::ComboBox::from_id_source(format!("rule_br_{}", rule.exe_name))
                                                     .selected_text(egui::RichText::new(br_txt).size(11.5).color(Color32::from_rgb(210, 222, 240)))
                                                     .width(74.0)
                                                     .show_ui(ui, |ui| {
@@ -4633,7 +5377,7 @@ impl AcerQuickSettingsApp {
                                                     _ => "Lv 4",
                                                 };
                                                 ui.label(egui::RichText::new("🛡 Blue Light:").size(11.5).color(Color32::from_rgb(140, 152, 172)));
-                                                egui::ComboBox::from_id_source(format!("rule_bl_{idx}"))
+                                                egui::ComboBox::from_id_source(format!("rule_bl_{}", rule.exe_name))
                                                     .selected_text(egui::RichText::new(bl_txt).size(11.5).color(Color32::from_rgb(210, 222, 240)))
                                                     .width(74.0)
                                                     .show_ui(ui, |ui| {
@@ -4662,17 +5406,29 @@ impl AcerQuickSettingsApp {
                                     let cmd = crate::app_rules::mode_to_preset_cmd(&m);
                                     self.selected_preset = m.clone();
                                     self.last_user_preset_edit = Instant::now();
+                                    self.last_b_change = None;
+                                    self.last_c_change = None;
                                     self.is_hdr_active = cmd == "hdr";
-                                    self.send_cmd(&["preset", cmd]);
+                                    if self.unified_hdr_bridge {
+                                        self.send_cmd(&["preset", cmd, "--unified"]);
+                                    } else {
+                                        self.send_cmd(&["preset", cmd]);
+                                    }
                                     if let Some(b) = br {
                                         self.brightness = b;
                                         self.last_user_b_edit = Instant::now();
-                                        self.send_cmd(&["brightness", &b.to_string()]);
+                                        if self.is_hdr_active {
+                                            self.send_cmd(&["sdr", &b.to_string()]);
+                                        } else {
+                                            self.send_cmd(&["brightness", &b.to_string()]);
+                                        }
                                     }
                                     if let Some(l) = bl {
                                         self.blue_light = l;
+                                        self.last_user_misc_edit = Instant::now();
                                         self.send_cmd(&["bluelight", &l.to_string()]);
                                     }
+                                    self.save_settings();
                                     self.show_toast(format!("Tested rule: {m}"));
                                 }
                             }
@@ -4683,6 +5439,254 @@ impl AcerQuickSettingsApp {
                 let _ = self.app_rules_config.save();
             }
         });
+    }
+
+    fn render_update_modal(&mut self, ctx: &egui::Context, accent: Color32) {
+        let cur_ver = env!("CARGO_PKG_VERSION");
+        let state_snapshot = self.update_state.clone();
+        let mut action_install: Option<(String, String, Option<String>)> = None;
+        let mut action_open_url: Option<String> = None;
+        let mut action_recheck = false;
+        let mut action_restart: Option<PathBuf> = None;
+        let mut action_close = false;
+
+        // Dim backdrop
+        let screen_rect = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("update_modal_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen_rect.min)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
+                ui.painter().rect_filled(rect, Rounding::ZERO, Color32::from_rgba_unmultiplied(6, 8, 12, 200));
+            });
+
+        egui::Area::new(egui::Id::new("update_modal_card"))
+            .order(egui::Order::Tooltip)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(16, 20, 28))
+                    .stroke(Stroke::new(1.2_f32, Color32::from_rgb(48, 58, 78)))
+                    .rounding(Rounding::same(10.0))
+                    .inner_margin(Margin::same(18.0))
+                    .show(ui, |ui| {
+                        ui.set_width(380.0);
+                        match &state_snapshot {
+                            UpdateCheckState::Available { version, url, asset_url, notes } => {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("⬆ Update Available").strong().size(14.0).color(Color32::from_rgb(52, 211, 153)));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.small_button("✕").clicked() {
+                                            action_close = true;
+                                        }
+                                    });
+                                });
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(format!("A new version of Acer Display Center is ready to install.\nCurrent: v{cur_ver}  →  Latest: {version}"))
+                                        .size(11.5)
+                                        .color(Color32::from_rgb(210, 220, 235)),
+                                );
+                                if !notes.is_empty() {
+                                    ui.add_space(8.0);
+                                    egui::Frame::none()
+                                        .fill(Color32::from_rgb(11, 14, 20))
+                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(32, 38, 52)))
+                                        .rounding(Rounding::same(6.0))
+                                        .inner_margin(Margin::same(8.0))
+                                        .show(ui, |ui| {
+                                            egui::ScrollArea::vertical().max_height(130.0).show(ui, |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(notes)
+                                                        .size(10.2)
+                                                        .color(Color32::from_rgb(175, 188, 208)),
+                                                );
+                                            });
+                                        });
+                                }
+                                ui.add_space(12.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(egui::RichText::new("⬇ Install Update").strong().size(11.5).color(Color32::WHITE))
+                                                .fill(Color32::from_rgb(16, 145, 98))
+                                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(52, 211, 153)))
+                                                .rounding(Rounding::same(5.0))
+                                                .min_size(Vec2::new(124.0, 28.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        action_install = Some((version.clone(), url.clone(), asset_url.clone()));
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(egui::RichText::new("Release Page").size(11.0).color(accent))
+                                                .fill(Color32::from_rgb(20, 26, 38))
+                                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(44, 54, 74)))
+                                                .rounding(Rounding::same(5.0))
+                                                .min_size(Vec2::new(88.0, 28.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        action_open_url = Some(url.clone());
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(egui::RichText::new("Recheck").size(11.0).color(Color32::from_rgb(180, 192, 210)))
+                                                .fill(Color32::from_rgb(24, 28, 38))
+                                                .rounding(Rounding::same(5.0))
+                                                .min_size(Vec2::new(66.0, 28.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        action_recheck = true;
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(egui::RichText::new("Later").size(11.0).color(Color32::from_rgb(148, 163, 184)))
+                                                .fill(Color32::from_rgb(24, 28, 38))
+                                                .rounding(Rounding::same(5.0))
+                                                .min_size(Vec2::new(54.0, 28.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        action_close = true;
+                                    }
+                                });
+                            }
+                            UpdateCheckState::Installing { version, status, .. } => {
+                                ctx.request_repaint_after(Duration::from_millis(50));
+                                ui.label(egui::RichText::new(format!("Installing {version}...")).strong().size(14.0).color(accent));
+                                ui.add_space(10.0);
+                                ui.horizontal(|ui| {
+                                    let (r, _) = ui.allocate_exact_size(Vec2::new(18.0, 18.0), egui::Sense::hover());
+                                    let angle = (ui.input(|i| i.time) * 8.0) as f32;
+                                    ui.painter().circle_stroke(r.center(), 7.0, Stroke::new(1.5, Color32::from_rgb(40, 50, 70)));
+                                    let p = r.center() + Vec2::new(angle.cos() * 7.0, angle.sin() * 7.0);
+                                    ui.painter().circle_filled(p, 2.5, Color32::from_rgb(52, 211, 153));
+                                    ui.label(egui::RichText::new(status).size(11.5).color(Color32::from_rgb(210, 220, 235)));
+                                });
+                                ui.add_space(6.0);
+                                ui.label(egui::RichText::new("Please keep this window open until installation finishes.").size(10.0).color(Color32::from_rgb(148, 163, 184)));
+                            }
+                            UpdateCheckState::Installed { version, installed_path } => {
+                                ui.label(egui::RichText::new(format!("✓ {version} Installed!")).strong().size(14.0).color(Color32::from_rgb(74, 222, 128)));
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(format!("Updated binary written to:\n{}\n\nRestart now to launch the new version.", installed_path.display()))
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(210, 220, 235)),
+                                );
+                                ui.add_space(12.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(egui::RichText::new("Restart Now").strong().size(11.5).color(Color32::WHITE))
+                                                .fill(Color32::from_rgb(16, 145, 98))
+                                                .rounding(Rounding::same(5.0))
+                                                .min_size(Vec2::new(110.0, 28.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        action_restart = Some(installed_path.clone());
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(egui::RichText::new("Later").size(11.0).color(Color32::from_rgb(180, 192, 210)))
+                                                .fill(Color32::from_rgb(24, 28, 38))
+                                                .rounding(Rounding::same(5.0))
+                                                .min_size(Vec2::new(72.0, 28.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        action_close = true;
+                                    }
+                                });
+                            }
+                            UpdateCheckState::Error { message, version, url, asset_url } => {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("Update Failed").strong().size(14.0).color(Color32::from_rgb(248, 113, 113)));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.small_button("✕").clicked() {
+                                            action_close = true;
+                                        }
+                                    });
+                                });
+                                ui.add_space(6.0);
+                                ui.label(egui::RichText::new(message).size(11.0).color(Color32::from_rgb(225, 200, 200)));
+                                ui.add_space(12.0);
+                                ui.horizontal(|ui| {
+                                    if let Some(ver) = version {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(egui::RichText::new("Retry Install").strong().size(11.0).color(Color32::WHITE))
+                                                    .fill(accent)
+                                                    .rounding(Rounding::same(5.0))
+                                                    .min_size(Vec2::new(100.0, 28.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            action_install = Some((
+                                                ver.clone(),
+                                                url.clone().unwrap_or_else(|| REPO_RELEASES_PAGE.to_string()),
+                                                asset_url.clone(),
+                                            ));
+                                        }
+                                    } else if ui
+                                        .add(
+                                            egui::Button::new(egui::RichText::new("Check Again").strong().size(11.0).color(Color32::WHITE))
+                                                .fill(accent)
+                                                .rounding(Rounding::same(5.0))
+                                                .min_size(Vec2::new(96.0, 28.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        action_recheck = true;
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(egui::RichText::new("Open Release Page").size(11.0).color(accent))
+                                                .fill(Color32::from_rgb(20, 26, 38))
+                                                .rounding(Rounding::same(5.0))
+                                                .min_size(Vec2::new(124.0, 28.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        action_open_url = Some(url.clone().unwrap_or_else(|| REPO_RELEASES_PAGE.to_string()));
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(egui::RichText::new("Close").size(11.0).color(Color32::from_rgb(180, 192, 210)))
+                                                .fill(Color32::from_rgb(24, 28, 38))
+                                                .rounding(Rounding::same(5.0))
+                                                .min_size(Vec2::new(60.0, 28.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        action_close = true;
+                                    }
+                                });
+                            }
+                            _ => {
+                                action_close = true;
+                            }
+                        }
+                    });
+            });
+
+        if let Some((ver, url, asset_url)) = action_install {
+            self.start_update_install(ver, url, asset_url);
+        } else if let Some(url) = action_open_url {
+            open_release_url(&url);
+        } else if action_recheck {
+            self.show_update_modal = false;
+            self.start_update_check();
+        } else if let Some(path) = action_restart {
+            restart_into_updated(&path);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if action_close {
+            self.show_update_modal = false;
+        }
     }
 
     fn render_hotkeys_popup(&mut self, ctx: &egui::Context, accent: Color32) {
@@ -4840,6 +5844,13 @@ fn get_tray_popup_pos(width: f32, _height: f32) -> Option<Pos2> {
 pub fn run_gui() -> Result<(), String> {
     #[cfg(windows)]
     unsafe {
+        // Best-effort cleanup of previous auto-update backup
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(name) = exe.file_name().and_then(|n| n.to_str()) {
+                let old = exe.with_file_name(format!("{name}.old"));
+                let _ = std::fs::remove_file(old);
+            }
+        }
         windows_sys::Win32::System::Console::FreeConsole();
 
         use std::os::windows::ffi::OsStrExt;
@@ -4924,14 +5935,9 @@ impl AcerReportApp {
 
 impl eframe::App for AcerReportApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Strict 15 FPS cap
-        const TARGET_FRAME_DURATION: Duration = Duration::from_millis(66);
-        let elapsed = self.last_frame_instant.elapsed();
-        if elapsed < TARGET_FRAME_DURATION {
-            std::thread::sleep(TARGET_FRAME_DURATION - elapsed);
-        }
+        // Non-blocking 15 FPS refresh cap (no UI thread sleep)
+        ctx.request_repaint_after(Duration::from_millis(66));
         self.last_frame_instant = Instant::now();
-        ctx.request_repaint_after(TARGET_FRAME_DURATION);
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -5090,4 +6096,41 @@ pub fn run_report_gui(title: String, content: String) -> Result<(), String> {
         Box::new(move |_cc| Ok(Box::new(AcerReportApp::new(title, content)))),
     )
     .map_err(|e| format!("Report GUI launch failed: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_parsing_handles_valid_invalid_and_prerelease() {
+        assert_eq!(parse_semver("v1.4.2"), Some((1, 4, 2)));
+        assert_eq!(parse_semver("1.4"), Some((1, 4, 0)));
+        assert_eq!(parse_semver("V2.0.1+build.7"), Some((2, 0, 1)));
+        assert_eq!(parse_semver("1.5.0-rc.1"), None);
+        assert_eq!(parse_semver("nightly"), None);
+        assert_eq!(parse_semver(""), None);
+    }
+
+    #[test]
+    fn release_and_download_url_validation_blocks_injection_and_wrong_hosts() {
+        assert!(is_valid_release_url(
+            "https://github.com/sidhantjohnaind/acer-display-center/releases/tag/v1.4.2"
+        ));
+        assert!(!is_valid_release_url(
+            "https://github.com/sidhantjohnaind/acer-display-center/releases/tag/v1.4.2&calc.exe"
+        ));
+        assert!(!is_valid_release_url("file:///etc/passwd"));
+        assert!(!is_valid_release_url("https://evil.example/releases/tag/v9.9.9"));
+
+        assert!(is_valid_download_url(
+            "https://github.com/sidhantjohnaind/acer-display-center/releases/download/v1.4.2/amctl-x86_64-unknown-linux-gnu"
+        ));
+        assert!(!is_valid_download_url(
+            "http://github.com/sidhantjohnaind/acer-display-center/releases/download/v1.4.2/amctl-x86_64-unknown-linux-gnu"
+        ));
+        assert!(!is_valid_download_url(
+            "https://evil.example/amctl-x86_64-unknown-linux-gnu"
+        ));
+    }
 }

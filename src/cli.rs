@@ -78,25 +78,42 @@ pub fn dispatch_command(mut args: Vec<String>) -> Result<String, String> {
                 "hdr" | "hdr400" => 11,
                 "reading" | "text" => 2,
                 "movie" | "cinema" => 3,
-                other => parse_u32(other)?,
+                other => {
+                    let v = parse_u32(other)?;
+                    if v > 11 {
+                        return Err(format!("Preset value {v} out of range (expected 0-11)."));
+                    }
+                    v
+                }
             };
+
+            // Validate monitor exists before toggling OS HDR
+            {
+                let mut set = MonitorSet::enumerate()?;
+                if !spec.map(|s| s.eq_ignore_ascii_case("all")).unwrap_or(false) {
+                    let _ = set.pick_mut_by_specifier(spec)?;
+                }
+            }
 
             let is_hdr = val == 11 || preset_name == "hdr" || preset_name == "hdr400";
 
-            // If switching to an SDR preset while Windows OS HDR is active, disable OS HDR first
-            // so the monitor hardware scaler unlocks and actually switches modes.
-            if !is_hdr && crate::hdr::get_os_hdr() {
-                crate::hdr::set_os_hdr(false);
-                std::thread::sleep(std::time::Duration::from_millis(200));
-            } else if is_hdr && !crate::hdr::get_os_hdr() {
-                crate::hdr::set_os_hdr(true);
-                std::thread::sleep(std::time::Duration::from_millis(200));
+            if is_unified {
+                if !is_hdr && crate::hdr::get_os_hdr() {
+                    if let Err(e) = crate::hdr::set_os_hdr(false) {
+                        eprintln!("Warning: Failed to disable OS HDR: {e}");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                } else if is_hdr && !crate::hdr::get_os_hdr() {
+                    if let Err(e) = crate::hdr::set_os_hdr(true) {
+                        eprintln!("Warning: Failed to enable OS HDR: {e}");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
             }
 
             with_monitor(spec, |mon| {
                 // Direct hardware Display Mode register (Acer 0xE2)
-                let _ = mon.set_vcp(0xE2, val);
-                Ok(())
+                mon.set_vcp(0xE2, val)
             })?;
 
             Ok(format!("Applied hardware preset '{preset_name}' (VCP 0xE2 = {val})."))
@@ -123,8 +140,22 @@ pub fn dispatch_command(mut args: Vec<String>) -> Result<String, String> {
         }
 
         "balance" => {
-            let offset = parse_flag_val(&args, "--offset").unwrap_or(-15.0) as i32;
-            let filtered: Vec<String> = args.into_iter().filter(|a| !a.starts_with("--offset")).collect();
+            let mut offset: i32 = -15;
+            let mut filtered = Vec::new();
+            let mut i = 0;
+            while i < args.len() {
+                let a = &args[i];
+                if let Some(val) = a.strip_prefix("--offset=") {
+                    offset = val.parse::<i32>().map_err(|e| format!("Invalid --offset '{val}': {e}"))?;
+                } else if a == "--offset" {
+                    let val = args.get(i + 1).ok_or_else(|| "Missing value for --offset".to_string())?;
+                    offset = val.parse::<i32>().map_err(|e| format!("Invalid --offset '{val}': {e}"))?;
+                    i += 1;
+                } else {
+                    filtered.push(a.clone());
+                }
+                i += 1;
+            }
             let master_spec = parse_optional_specifier(&filtered);
 
             let mut set = MonitorSet::enumerate()?;
@@ -132,17 +163,24 @@ pub fn dispatch_command(mut args: Vec<String>) -> Result<String, String> {
                 return Ok("Only one monitor detected; balance requires 2+ displays.".to_string());
             }
 
+            let master_idx = resolve_monitor_index(&mut set, master_spec)?;
             let master_b = {
-                let master_mon = set.pick_mut_by_specifier(master_spec)?;
+                let master_mon = &mut set.monitors_mut()[master_idx];
                 let (b, _) = master_mon.get_vcp(0x10)?;
                 b
             };
 
-            for (i, mon) in set.monitors_mut().iter_mut().enumerate() {
-                if i > 0 {
-                    let sec_b = ((master_b as i32) + offset).clamp(0, 100) as u32;
-                    let _ = acer::brightness(mon, sec_b);
+            let mut errs = Vec::new();
+            for (idx, mon) in set.monitors_mut().iter_mut().enumerate() {
+                if idx != master_idx {
+                    let sec_b = ((master_b as i32).saturating_add(offset)).clamp(0, 100) as u32;
+                    if let Err(e) = acer::brightness(mon, sec_b) {
+                        errs.push(format!("{}: {e}", mon.description));
+                    }
                 }
+            }
+            if !errs.is_empty() {
+                return Err(format!("Balance errors: {}", errs.join("; ")));
             }
             Ok(format!("Balanced secondary displays with offset {offset} relative to master brightness ({master_b}%)."))
         }
@@ -166,12 +204,31 @@ pub fn dispatch_command(mut args: Vec<String>) -> Result<String, String> {
         }
 
         "idle-dimmer" => {
-            let idle_secs = parse_flag_u64(&args, "--idle-secs").unwrap_or(300);
-            let dim_to = parse_flag_u32(&args, "--dim-to").unwrap_or(10);
-            let filtered: Vec<String> = args
-                .into_iter()
-                .filter(|a| !a.starts_with("--idle-secs") && !a.starts_with("--dim-to"))
-                .collect();
+            let mut idle_secs: u64 = 300;
+            let mut dim_to: u32 = 10;
+            let mut filtered = Vec::new();
+            let mut i = 0;
+            while i < args.len() {
+                let a = &args[i];
+                if let Some(val) = a.strip_prefix("--idle-secs=") {
+                    idle_secs = val.parse::<u64>().map_err(|e| format!("Invalid --idle-secs '{val}': {e}"))?;
+                } else if a == "--idle-secs" {
+                    let val = args.get(i + 1).ok_or_else(|| "Missing value for --idle-secs".to_string())?;
+                    idle_secs = val.parse::<u64>().map_err(|e| format!("Invalid --idle-secs '{val}': {e}"))?;
+                    i += 1;
+                } else if let Some(val) = a.strip_prefix("--dim-to=") {
+                    dim_to = val.parse::<u32>().map_err(|e| format!("Invalid --dim-to '{val}': {e}"))?.min(100);
+                } else if a == "--dim-to" {
+                    let val = args.get(i + 1).ok_or_else(|| "Missing value for --dim-to".to_string())?;
+                    dim_to = val.parse::<u32>().map_err(|e| format!("Invalid --dim-to '{val}': {e}"))?.min(100);
+                    i += 1;
+                } else if a.starts_with('-') {
+                    return Err(format!("Unknown flag '{a}' for idle-dimmer"));
+                } else {
+                    filtered.push(a.clone());
+                }
+                i += 1;
+            }
             let spec = parse_optional_specifier(&filtered);
             idle::run_idle_dimmer(idle_secs, dim_to, spec)?;
             Ok("Idle dimmer stopped.".to_string())
@@ -194,12 +251,23 @@ pub fn dispatch_command(mut args: Vec<String>) -> Result<String, String> {
 
         "test-pattern" => {
             let name = args.first().map(|s| s.as_str()).unwrap_or("grid");
-            Ok(pattern::render_pattern(name))
+            pattern::render_pattern(name)
         }
 
         "report" => {
             let title = if !args.is_empty() { args.remove(0) } else { "Acer Monitor Report".into() };
-            let content = args.join(" ");
+            let content = if args.first().map(|s| s.as_str()) == Some("--file") {
+                if let Some(path) = args.get(1) {
+                    let body = std::fs::read_to_string(path)
+                        .unwrap_or_else(|e| format!("Failed to read report file '{path}': {e}"));
+                    let _ = std::fs::remove_file(path);
+                    body
+                } else {
+                    String::new()
+                }
+            } else {
+                args.join(" ")
+            };
             crate::gui::run_report_gui(title, content)?;
             Ok(String::new())
         }
@@ -255,30 +323,20 @@ pub fn dispatch_command(mut args: Vec<String>) -> Result<String, String> {
                 return Err("No valid rules specified. Usage: acer_monitor_cli auto-profile --rule \"process_name:profile.json\"".to_string());
             }
 
+            let mut active_rules = std::collections::HashSet::new();
             loop {
+                let running = crate::app_rules::snapshot_running_exes();
                 for rule in &rules {
-                    let parts: Vec<&str> = rule.split(':').collect();
-                    if parts.len() == 2 {
-                        let proc_name = parts[0];
-                        let profile_path = parts[1];
-
-                        #[cfg(unix)]
-                        {
-                            if let Ok(out) = std::process::Command::new("pgrep").arg(proc_name).output() {
-                                if !out.stdout.is_empty() {
-                                    let _ = with_monitor(None, |mon| profile_load(mon, profile_path));
-                                }
-                            }
+                    if let Some((proc_name, profile_path)) = rule.split_once(':') {
+                        let proc_lower = proc_name.trim().to_ascii_lowercase();
+                        if proc_lower.is_empty() || profile_path.trim().is_empty() {
+                            continue;
                         }
-
-                        #[cfg(windows)]
-                        {
-                            if let Ok(out) = std::process::Command::new("tasklist").args(&["/FI", &format!("IMAGENAME eq {proc_name}")]).output() {
-                                let text = String::from_utf8_lossy(&out.stdout);
-                                if text.contains(proc_name) {
-                                    let _ = with_monitor(None, |mon| profile_load(mon, profile_path));
-                                }
-                            }
+                        let is_running = running.contains(&proc_lower);
+                        if is_running && active_rules.insert(rule.clone()) {
+                            let _ = with_monitor(None, |mon| profile_load(mon, profile_path.trim()));
+                        } else if !is_running {
+                            active_rules.remove(rule);
                         }
                     }
                 }
@@ -298,51 +356,47 @@ pub fn dispatch_command(mut args: Vec<String>) -> Result<String, String> {
                         return Err("Usage: amctl hdr exit-preset <standard|eco|graphics|action|racing|sports|user>".into());
                     }
                     settings.hdr_exit_preset = norm.clone();
-                    let path = crate::gui::GuiSettings::config_path();
-                    if let Ok(json) = serde_json::to_string_pretty(&settings) {
-                        let _ = std::fs::write(path, json);
-                    }
+                    settings.save()?;
                     return Ok(format!("HDR exit preset set to '{norm}'."));
                 }
                 return Ok(format!("Current HDR exit preset: '{}'", settings.hdr_exit_preset));
             }
-            
-            let (mode, action) = match target_sub {
-                "os" => ("os", args.get(1).map(|s| s.as_str()).unwrap_or("toggle")),
-                "monitor" | "display" | "hardware" => ("monitor", args.get(1).map(|s| s.as_str()).unwrap_or("toggle")),
-                "both" => ("both", args.get(1).map(|s| s.as_str()).unwrap_or("toggle")),
-                act => ("both", act),
+
+            let (mode, action, spec_idx) = match target_sub {
+                "os" => ("os", args.get(1).map(|s| s.as_str()).unwrap_or("toggle"), 2),
+                "monitor" | "display" | "hardware" => ("monitor", args.get(1).map(|s| s.as_str()).unwrap_or("toggle"), 2),
+                "both" => ("both", args.get(1).map(|s| s.as_str()).unwrap_or("toggle"), 2),
+                act => ("both", act, 1),
             };
 
+            let parse_hdr_action = |act: &str| -> Result<Option<bool>, String> {
+                match act.to_ascii_lowercase().as_str() {
+                    "on" | "enable" | "1" => Ok(Some(true)),
+                    "off" | "disable" | "0" => Ok(Some(false)),
+                    "toggle" => Ok(None),
+                    other => Err(format!("Unknown HDR action '{other}'. Use on, off, or toggle.")),
+                }
+            };
+            let requested = parse_hdr_action(action)?;
+
             if mode == "os" {
-                let enable = match action {
-                    "on" | "enable" | "1" => true,
-                    "off" | "disable" | "0" => false,
-                    "toggle" => !crate::hdr::get_os_hdr(),
-                    _ => true,
-                };
-                crate::hdr::set_os_hdr(enable);
+                let enable = requested.unwrap_or_else(|| !crate::hdr::get_os_hdr());
+                crate::hdr::set_os_hdr(enable)?;
                 let os_str = if enable { "ON" } else { "OFF" };
                 return Ok(format!("OS-level HDR set to {os_str}."));
             }
 
-            let filtered: Vec<String> = args.iter()
-                .filter(|a| *a != "os" && *a != "monitor" && *a != "display" && *a != "hardware" && *a != "both" && *a != "on" && *a != "off" && *a != "enable" && *a != "disable" && *a != "toggle" && *a != "1" && *a != "0")
-                .cloned()
-                .collect();
-            let spec = parse_optional_specifier(&filtered);
+            let spec = args.get(spec_idx).map(|s| s.as_str());
             let mut out = String::new();
 
             with_monitor(spec, |mon| {
-                let enable = match action {
-                    "on" | "enable" | "1" => true,
-                    "off" | "disable" | "0" => false,
-                    "toggle" => {
+                let enable = match requested {
+                    Some(b) => b,
+                    None => {
                         let mon_hdr = mon.get_vcp(0xE2).map(|(v, _)| v == 11).unwrap_or(false);
                         let os_hdr = if mode == "both" { crate::hdr::get_os_hdr() } else { false };
                         !(mon_hdr || os_hdr)
                     }
-                    _ => true,
                 };
 
                 let (mode_val, mode_name) = if enable {
@@ -364,7 +418,9 @@ pub fn dispatch_command(mut args: Vec<String>) -> Result<String, String> {
                     let _ = acer::brightness(mon, 100);
                 }
                 if mode == "both" {
-                    crate::hdr::set_os_hdr(enable);
+                    if let Err(e) = crate::hdr::set_os_hdr(enable) {
+                        eprintln!("Warning: OS HDR toggle failed: {e}");
+                    }
                     let os_hdr_str = if enable { "ON" } else { "OFF" };
                     out = format!("Unified OS + Hardware HDR set to {os_hdr_str}! Display mode set to '{mode_name}' and OS HDR toggled {os_hdr_str}.");
                 } else {
@@ -426,36 +482,79 @@ pub fn dispatch_command(mut args: Vec<String>) -> Result<String, String> {
         }
 
         "solar" | "solar-schedule" => {
-            let lat = parse_flag_val(&args, "--lat").unwrap_or(28.61);
-            let lon = parse_flag_val(&args, "--lon").unwrap_or(77.20);
-            let day_b = parse_flag_u32(&args, "--day-b").unwrap_or(80);
-            let night_b = parse_flag_u32(&args, "--night-b").unwrap_or(20);
-            let day_bl = parse_flag_u32(&args, "--day-bl").unwrap_or(0);
-            let night_bl = parse_flag_u32(&args, "--night-bl").unwrap_or(3);
+            let mut lat: f64 = 28.61;
+            let mut lon: f64 = 77.20;
+            let mut day_b: u32 = 80;
+            let mut night_b: u32 = 20;
+            let mut day_bl: u32 = 0;
+            let mut night_bl: u32 = 3;
+            let mut day_ct: Option<u32> = None;
+            let mut night_ct: Option<u32> = None;
+            let mut filtered = Vec::new();
 
-            let day_ct = parse_flag_str(&args, "--day-ct").and_then(|s| parse_color_temp(&s).ok());
-            let night_ct = parse_flag_str(&args, "--night-ct").and_then(|s| parse_color_temp(&s).ok());
+            let mut i = 0;
+            while i < args.len() {
+                let a = &args[i];
+                let (flag, inline_val) = match a.split_once('=') {
+                    Some((f, v)) => (f, Some(v)),
+                    None => (a.as_str(), None),
+                };
+                let take_val = |i: &mut usize| -> Result<String, String> {
+                    if let Some(v) = inline_val {
+                        Ok(v.to_string())
+                    } else {
+                        *i += 1;
+                        args.get(*i)
+                            .cloned()
+                            .ok_or_else(|| format!("Missing value for {flag}"))
+                    }
+                };
+                match flag {
+                    "--lat" => {
+                        let v = take_val(&mut i)?;
+                        lat = v.parse::<f64>().map_err(|e| format!("Invalid --lat '{v}': {e}"))?;
+                    }
+                    "--lon" => {
+                        let v = take_val(&mut i)?;
+                        lon = v.parse::<f64>().map_err(|e| format!("Invalid --lon '{v}': {e}"))?;
+                    }
+                    "--day-b" => {
+                        let v = take_val(&mut i)?;
+                        day_b = v.parse::<u32>().map_err(|e| format!("Invalid --day-b '{v}': {e}"))?.min(100);
+                    }
+                    "--night-b" => {
+                        let v = take_val(&mut i)?;
+                        night_b = v.parse::<u32>().map_err(|e| format!("Invalid --night-b '{v}': {e}"))?.min(100);
+                    }
+                    "--day-bl" => {
+                        let v = take_val(&mut i)?;
+                        day_bl = parse_bluelight(&v)?;
+                    }
+                    "--night-bl" => {
+                        let v = take_val(&mut i)?;
+                        night_bl = parse_bluelight(&v)?;
+                    }
+                    "--day-ct" => {
+                        let v = take_val(&mut i)?;
+                        day_ct = Some(parse_color_temp(&v)?);
+                    }
+                    "--night-ct" => {
+                        let v = take_val(&mut i)?;
+                        night_ct = Some(parse_color_temp(&v)?);
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("Unknown flag '{other}' for solar-schedule"));
+                    }
+                    _ => filtered.push(a.clone()),
+                }
+                i += 1;
+            }
 
             let schedule = SolarSchedule::new(lat, lon, day_b, night_b, day_bl, night_bl, day_ct, night_ct);
             let (target_b, target_bl, target_ct) = schedule.calculate_targets();
 
             let is_day = schedule.is_daytime();
             let mode_name = if is_day { "Day Mode" } else { "Night Mode" };
-
-            let mut filtered = Vec::new();
-            let mut skip_next = false;
-            for arg in &args {
-                if skip_next {
-                    skip_next = false;
-                    continue;
-                }
-                if arg == "--lat" || arg == "--lon" || arg == "--day-b" || arg == "--night-b" || arg == "--day-bl" || arg == "--night-bl" || arg == "--day-ct" || arg == "--night-ct" {
-                    skip_next = true;
-                    continue;
-                }
-                filtered.push(arg.clone());
-            }
-
             let spec = parse_optional_specifier(&filtered);
 
             with_monitor(spec, |mon| {
@@ -488,16 +587,14 @@ pub fn dispatch_command(mut args: Vec<String>) -> Result<String, String> {
         "list" => {
             let mut set = MonitorSet::enumerate()?;
             if args.iter().any(|a| a == "--json" || a == "-j") {
-                let items: Vec<String> = set
+                let items: Vec<serde_json::Value> = set
                     .monitors_mut()
                     .iter()
                     .enumerate()
-                    .map(|(i, m)| {
-                        let desc_escaped = m.description.replace('"', "\\\"");
-                        format!("  {{\"index\": {i}, \"description\": \"{desc_escaped}\"}}")
-                    })
+                    .map(|(i, m)| serde_json::json!({ "index": i, "description": m.description }))
                     .collect();
-                Ok(format!("[\n{}\n]", items.join(",\n")))
+                serde_json::to_string_pretty(&items)
+                    .map_err(|e| format!("Failed to serialize monitor list: {e}"))
             } else {
                 let mut out = String::new();
                 for (i, m) in set.monitors_mut().iter().enumerate() {
@@ -522,7 +619,9 @@ pub fn dispatch_command(mut args: Vec<String>) -> Result<String, String> {
             if args.is_empty() {
                 return Err("Usage: acer_monitor_cli get <vcp_code> [specifier]".to_string());
             }
-            let code = parse_u32(&args[0])? as u8;
+            let code_u32 = parse_u32(&args[0])?;
+            let code = u8::try_from(code_u32)
+                .map_err(|_| format!("VCP code 0x{code_u32:X} out of range (expected 0x00..=0xFF)"))?;
             let spec = parse_optional_specifier(&args[1..]);
             let mut out = String::new();
             with_monitor(spec, |mon| {
@@ -537,7 +636,9 @@ pub fn dispatch_command(mut args: Vec<String>) -> Result<String, String> {
             if args.len() < 2 {
                 return Err("Usage: acer_monitor_cli set <vcp_code> <value> [specifier]".to_string());
             }
-            let code = parse_u32(&args[0])? as u8;
+            let code_u32 = parse_u32(&args[0])?;
+            let code = u8::try_from(code_u32)
+                .map_err(|_| format!("VCP code 0x{code_u32:X} out of range (expected 0x00..=0xFF)"))?;
             let value = parse_u32(&args[1])?;
             let spec = parse_optional_specifier(&args[2..]);
             with_monitor(spec, |mon| mon.set_vcp(code, value))?;
@@ -561,11 +662,11 @@ pub fn dispatch_command(mut args: Vec<String>) -> Result<String, String> {
         }
 
         "volume" => {
-            if args.is_empty() {
-                return Err("Usage: acer_monitor_cli volume <0-100 | +val | -val> [--osd] [specifier]".to_string());
-            }
             let show_osd = args.iter().any(|a| a == "--osd");
             let filtered: Vec<String> = args.into_iter().filter(|a| a != "--osd").collect();
+            if filtered.is_empty() {
+                return Err("Usage: acer_monitor_cli volume <0-100 | +val | -val> [--osd] [specifier]".to_string());
+            }
             let val_str = &filtered[0];
             let spec = parse_optional_specifier(&filtered[1..]);
 
@@ -587,11 +688,11 @@ pub fn dispatch_command(mut args: Vec<String>) -> Result<String, String> {
         }
 
         "mute" => {
-            if args.is_empty() {
-                return Err("Usage: acer_monitor_cli mute <on|off|toggle> [--osd] [specifier]".to_string());
-            }
             let show_osd = args.iter().any(|a| a == "--osd");
             let filtered: Vec<String> = args.into_iter().filter(|a| a != "--osd").collect();
+            if filtered.is_empty() {
+                return Err("Usage: acer_monitor_cli mute <on|off|toggle> [--osd] [specifier]".to_string());
+            }
             let val_str = &filtered[0];
             let spec = parse_optional_specifier(&filtered[1..]);
 
@@ -665,7 +766,7 @@ pub fn dispatch_command(mut args: Vec<String>) -> Result<String, String> {
             if args.is_empty() {
                 let spec = parse_optional_specifier(&args);
                 let (val, _) = with_monitor(spec, |mon| acer::get_overdrive(mon))?;
-                let name = match val { 0 => "Off", 1 => "Normal", 2 => "Extreme", _ => "Off" };
+                let name = match val { 0 => "Off", 1 => "Normal", 2 => "Extreme", _ => "Unknown" };
                 return Ok(format!("OverDrive: {name} ({val})"));
             }
             let val_str = &args[0];
@@ -743,7 +844,7 @@ pub fn dispatch_command(mut args: Vec<String>) -> Result<String, String> {
             if args.is_empty() {
                 let spec = parse_optional_specifier(&args);
                 let (val, _) = with_monitor(spec, |mon| acer::get_gamma(mon))?;
-                let name = match val { 0 => "1.8", 1 => "2.2", 2 => "2.4", _ => "2.2" };
+                let name = match val { 0 => "1.8", 1 => "2.0", 2 => "2.2", 3 => "2.4", 4 => "2.6", _ => "Unknown" };
                 return Ok(format!("Gamma: {name} ({val})"));
             }
             let value = parse_gamma(&args[0])?;
@@ -759,12 +860,20 @@ pub fn dispatch_command(mut args: Vec<String>) -> Result<String, String> {
                 let name = match val { 0 => "Warm", 1 => "Normal", 2 => "Cool", 3 => "BlueLight", 4 => "User", _ => "Normal" };
                 return Ok(format!("Color Temperature: {name} ({val})"));
             }
-            if crate::hdr::get_os_hdr() {
-                crate::hdr::set_os_hdr(false);
-                std::thread::sleep(std::time::Duration::from_millis(150));
-            }
             let value = parse_color_temp(&args[0])?;
             let spec = parse_optional_specifier(&args[1..]);
+            {
+                let mut set = MonitorSet::enumerate()?;
+                if !spec.map(|s| s.eq_ignore_ascii_case("all")).unwrap_or(false) {
+                    let _ = set.pick_mut_by_specifier(spec)?;
+                }
+            }
+            if crate::hdr::get_os_hdr() {
+                if let Err(e) = crate::hdr::set_os_hdr(false) {
+                    eprintln!("Warning: Failed to disable OS HDR: {e}");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
             with_monitor(spec, |mon| acer::color_temp(mon, value))?;
             Ok("OK".to_string())
         }
@@ -964,18 +1073,33 @@ pub fn dispatch_command(mut args: Vec<String>) -> Result<String, String> {
             let sub = args[0].to_ascii_lowercase();
             match sub.as_str() {
                 "red" | "r" => {
+                    if args.len() < 2 {
+                        let spec = parse_optional_specifier(&args[1..]);
+                        let (r, _) = with_monitor(spec, |mon| mon.get_vcp(0x6C))?;
+                        return Ok(format!("Red Bias: {r}%"));
+                    }
                     let val = parse_u32(&args[1])?.clamp(0, 100);
                     let spec = parse_optional_specifier(&args[2..]);
                     with_monitor(spec, |mon| acer::red_bias(mon, val))?;
                     Ok("OK".to_string())
                 }
                 "green" | "g" => {
+                    if args.len() < 2 {
+                        let spec = parse_optional_specifier(&args[1..]);
+                        let (g, _) = with_monitor(spec, |mon| mon.get_vcp(0x6E))?;
+                        return Ok(format!("Green Bias: {g}%"));
+                    }
                     let val = parse_u32(&args[1])?.clamp(0, 100);
                     let spec = parse_optional_specifier(&args[2..]);
                     with_monitor(spec, |mon| acer::green_bias(mon, val))?;
                     Ok("OK".to_string())
                 }
                 "blue" | "b" => {
+                    if args.len() < 2 {
+                        let spec = parse_optional_specifier(&args[1..]);
+                        let (b, _) = with_monitor(spec, |mon| mon.get_vcp(0x70))?;
+                        return Ok(format!("Blue Bias: {b}%"));
+                    }
                     let val = parse_u32(&args[1])?.clamp(0, 100);
                     let spec = parse_optional_specifier(&args[2..]);
                     with_monitor(spec, |mon| acer::blue_bias(mon, val))?;
@@ -1029,11 +1153,11 @@ pub fn dispatch_command(mut args: Vec<String>) -> Result<String, String> {
         }
 
         "brightness" => {
-            if args.is_empty() {
-                return Err("Usage: acer_monitor_cli brightness <0-100 | +val | -val> [--osd] [specifier]".to_string());
-            }
             let show_osd = args.iter().any(|a| a == "--osd");
             let filtered: Vec<String> = args.into_iter().filter(|a| a != "--osd").collect();
+            if filtered.is_empty() {
+                return Err("Usage: acer_monitor_cli brightness <0-100 | +val | -val> [--osd] [specifier]".to_string());
+            }
             let val_str = &filtered[0];
             let spec = parse_optional_specifier(&filtered[1..]);
 
@@ -1055,11 +1179,11 @@ pub fn dispatch_command(mut args: Vec<String>) -> Result<String, String> {
         }
 
         "contrast" => {
-            if args.is_empty() {
-                return Err("Usage: acer_monitor_cli contrast <0-100 | +val | -val> [--osd] [specifier]".to_string());
-            }
             let show_osd = args.iter().any(|a| a == "--osd");
             let filtered: Vec<String> = args.into_iter().filter(|a| a != "--osd").collect();
+            if filtered.is_empty() {
+                return Err("Usage: acer_monitor_cli contrast <0-100 | +val | -val> [--osd] [specifier]".to_string());
+            }
             let val_str = &filtered[0];
             let spec = parse_optional_specifier(&filtered[1..]);
 
@@ -1290,91 +1414,108 @@ pub fn dispatch_command(mut args: Vec<String>) -> Result<String, String> {
     }
 }
 
+#[cfg(unix)]
 fn install_systemd_service() -> Result<String, String> {
-    let service_content = r#"[Unit]
-Description=Acer Monitor DDC/CI Control Daemon
-After=graphical-session.target
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "/usr/local/bin/amctl".to_string());
+    let service_content = format!(
+        "[Unit]\nDescription=Acer Display Center IPC & Background Daemon\nAfter=graphical-session.target\n\n[Service]\nType=simple\nExecStart=\"{exe}\" tray\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=graphical-session.target\n"
+    );
 
-[Service]
-Type=simple
-ExecStart=/usr/local/bin/acer_monitor_cli server
-Restart=on-failure
-RestartSec=3
-
-[Install]
-WantedBy=default.target
-"#;
-
-    let home = std::env::var("HOME").map_err(|_| "Could not determine HOME directory.".to_string())?;
-    let service_dir = std::path::Path::new(&home).join(".config/systemd/user");
+    let xdg = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .map(std::path::PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty() && p.is_absolute());
+    let config_dir = match xdg {
+        Some(p) => p,
+        None => {
+            let home = std::env::var("HOME").map_err(|_| "Could not determine HOME directory.".to_string())?;
+            std::path::PathBuf::from(home).join(".config")
+        }
+    };
+    let service_dir = config_dir.join("systemd/user");
     std::fs::create_dir_all(&service_dir).map_err(|e| format!("Failed to create service dir: {e}"))?;
-    let service_path = service_dir.join("acer-monitor.service");
-    std::fs::write(&service_path, service_content).map_err(|e| format!("Failed to write service file: {e}"))?;
+    let service_path = service_dir.join("acer-display-center.service");
+    let tmp = service_dir.join(format!(".acer-display-center.service.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, service_content).map_err(|e| format!("Failed to write service file: {e}"))?;
+    if let Err(e) = std::fs::rename(&tmp, &service_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Failed to install service file: {e}"));
+    }
 
-    let _ = std::process::Command::new("systemctl")
+    let status = std::process::Command::new("systemctl")
         .args(&["--user", "daemon-reload"])
         .status();
+    if let Ok(s) = status {
+        if !s.success() {
+            eprintln!("Warning: systemctl --user daemon-reload exited with {s}");
+        }
+    }
 
     Ok(format!(
-        "Systemd user service installed at '{}'.\nEnable and start with:\n  systemctl --user enable --now acer-monitor",
+        "Systemd user service installed at '{}'.\nEnable and start with:\n  systemctl --user enable --now acer-display-center.service",
         service_path.display()
     ))
+}
+
+#[cfg(not(unix))]
+fn install_systemd_service() -> Result<String, String> {
+    Err("Systemd user services are only supported on Linux/Unix systems.".to_string())
 }
 
 fn install_desktop_entry() -> Result<String, String> {
     #[cfg(unix)]
     {
-        let desktop_content = r#"[Desktop Entry]
-Name=Acer Monitor Control
-Comment=Control Acer Monitor Brightness, Presets, and Solar Schedules
-Exec=/usr/local/bin/acer_monitor_cli brightness 50 --osd
-Icon=display
-Terminal=false
-Type=Application
-Categories=Utility;Settings;HardwareSettings;
-Actions=DayMode;NightMode;GamingPreset;EcoPreset;
+        let exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| "/usr/local/bin/amctl".to_string());
+        let desktop_content = format!(
+            "[Desktop Entry]\nName=Acer Display Center\nComment=Control Acer Monitor Brightness, Presets, and Settings\nExec=\"{exe}\" gui\nIcon=display\nTerminal=false\nType=Application\nCategories=Utility;Settings;HardwareSettings;\nActions=GamingPreset;EcoPreset;NightDim;\n\n[Desktop Action GamingPreset]\nName=Action Gaming Mode\nExec=\"{exe}\" preset action\n\n[Desktop Action EcoPreset]\nName=ECO Power Saving Mode\nExec=\"{exe}\" preset eco\n\n[Desktop Action NightDim]\nName=Night Brightness (15%)\nExec=\"{exe}\" brightness 15 --osd\n"
+        );
 
-[Desktop Action DayMode]
-Name=Apply Day Mode
-Exec=/usr/local/bin/acer_monitor_cli solar-schedule --lat 28.61 --lon 77.20 --day-b 90
-
-[Desktop Action NightMode]
-Name=Apply Night Mode
-Exec=/usr/local/bin/acer_monitor_cli brightness 15 --osd
-
-[Desktop Action GamingPreset]
-Name=Gaming HDR Mode
-Exec=/usr/local/bin/acer_monitor_cli preset hdr
-
-[Desktop Action EcoPreset]
-Name=ECO Power Saving Mode
-Exec=/usr/local/bin/acer_monitor_cli preset eco
-"#;
-
-        let home = std::env::var("HOME").map_err(|_| "Could not determine HOME directory.".to_string())?;
-        let app_dir = std::path::Path::new(&home).join(".local/share/applications");
+        let xdg = std::env::var("XDG_DATA_HOME")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty() && p.is_absolute());
+        let data_dir = match xdg {
+            Some(p) => p,
+            None => {
+                let home = std::env::var("HOME").map_err(|_| "Could not determine HOME directory.".to_string())?;
+                std::path::PathBuf::from(home).join(".local/share")
+            }
+        };
+        let app_dir = data_dir.join("applications");
         std::fs::create_dir_all(&app_dir).map_err(|e| format!("Failed to create applications dir: {e}"))?;
-        let file_path = app_dir.join("acer-monitor-control.desktop");
-        std::fs::write(&file_path, desktop_content).map_err(|e| format!("Failed to write desktop entry: {e}"))?;
+        let file_path = app_dir.join("acer-display-center.desktop");
+        let tmp = app_dir.join(format!(".acer-display-center.desktop.tmp.{}", std::process::id()));
+        std::fs::write(&tmp, desktop_content).map_err(|e| format!("Failed to write desktop entry: {e}"))?;
+        if let Err(e) = std::fs::rename(&tmp, &file_path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("Failed to install desktop entry: {e}"));
+        }
 
         Ok(format!(
-            "Installed Desktop Entry at '{}'.\n'Acer Monitor Control' is now available in your Application Launcher menu!",
+            "Installed Desktop Entry at '{}'.\n'Acer Display Center' is now available in your Application Launcher menu!",
             file_path.display()
         ))
     }
 
     #[cfg(windows)]
     {
+        let exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| "amctl.exe".to_string());
         let appdata = std::env::var("APPDATA").map_err(|_| "Could not determine APPDATA directory.".to_string())?;
         let start_menu = std::path::Path::new(&appdata).join("Microsoft\\Windows\\Start Menu\\Programs");
         std::fs::create_dir_all(&start_menu).map_err(|e| format!("Failed to create Start Menu dir: {e}"))?;
         let link_path = start_menu.join("Acer Monitor Control.bat");
 
-        let bat_content = "@echo off\r\nacer_monitor_cli.exe brightness 50 --osd\r\n";
+        let bat_content = format!("@echo off\r\nstart \"\" \"{exe}\" gui\r\n");
         std::fs::write(&link_path, bat_content).map_err(|e| format!("Failed to write Start Menu shortcut: {e}"))?;
 
         Ok(format!(
-            "Installed Windows Start Menu shortcut at '{}'.\n'Acer Monitor Control' is now available in your Start Menu!",
+            "Installed Windows Start Menu launcher at '{}'.\n'Acer Monitor Control' is now available in your Start Menu!",
             link_path.display()
         ))
     }
@@ -1386,41 +1527,60 @@ fn sync_monitors(master_spec: Option<&str>) -> Result<String, String> {
         return Ok("Only one monitor detected; no secondary displays to sync.".to_string());
     }
 
+    let master_idx = resolve_monitor_index(&mut set, master_spec)?;
     let (master_brightness, master_contrast) = {
-        let master_mon = set.pick_mut_by_specifier(master_spec)?;
+        let master_mon = &mut set.monitors_mut()[master_idx];
         let (b, _) = master_mon.get_vcp(0x10)?;
         let (c, _) = master_mon.get_vcp(0x12)?;
         (b, c)
     };
 
-    let mut synced_count = 0;
-    for mon in set.monitors_mut() {
-        let _ = acer::brightness(mon, master_brightness);
-        let _ = acer::contrast(mon, master_contrast);
-        synced_count += 1;
+    let mut synced_count = 0usize;
+    let mut errs = Vec::new();
+    for (i, mon) in set.monitors_mut().iter_mut().enumerate() {
+        if i == master_idx {
+            synced_count += 1;
+            continue;
+        }
+        let b_res = acer::brightness(mon, master_brightness);
+        let c_res = acer::contrast(mon, master_contrast);
+        match (b_res, c_res) {
+            (Ok(()), Ok(())) => synced_count += 1,
+            (Err(e), _) | (_, Err(e)) => errs.push(format!("{}: {e}", mon.description)),
+        }
+    }
+
+    if !errs.is_empty() {
+        return Err(format!(
+            "Synced {synced_count} monitor(s), but failed on: {}",
+            errs.join("; ")
+        ));
     }
 
     Ok(format!("Synchronized brightness ({master_brightness}) and contrast ({master_contrast}) across {synced_count} monitors."))
 }
 
-fn parse_flag_val(args: &[String], flag: &str) -> Option<f64> {
-    let idx = args.iter().position(|a| a == flag)?;
-    args.get(idx + 1).and_then(|v| v.parse::<f64>().ok())
-}
-
-fn parse_flag_u32(args: &[String], flag: &str) -> Option<u32> {
-    let idx = args.iter().position(|a| a == flag)?;
-    args.get(idx + 1).and_then(|v| v.parse::<u32>().ok())
-}
-
-fn parse_flag_u64(args: &[String], flag: &str) -> Option<u64> {
-    let idx = args.iter().position(|a| a == flag)?;
-    args.get(idx + 1).and_then(|v| v.parse::<u64>().ok())
-}
-
-fn parse_flag_str(args: &[String], flag: &str) -> Option<String> {
-    let idx = args.iter().position(|a| a == flag)?;
-    args.get(idx + 1).cloned()
+fn resolve_monitor_index(set: &mut MonitorSet, spec: Option<&str>) -> Result<usize, String> {
+    let Some(spec) = spec else {
+        if set.monitors_mut().is_empty() {
+            return Err("No monitors found".to_string());
+        }
+        return Ok(0);
+    };
+    if let Ok(idx) = spec.parse::<usize>() {
+        if idx < set.monitors_mut().len() {
+            return Ok(idx);
+        }
+        return Err(format!(
+            "Monitor index {idx} out of range (0..{})",
+            set.monitors_mut().len().saturating_sub(1)
+        ));
+    }
+    let spec_lower = spec.to_lowercase();
+    set.monitors_mut()
+        .iter()
+        .position(|m| m.description.to_lowercase().contains(&spec_lower))
+        .ok_or_else(|| format!("No monitor description matching '{spec}'. Use 'acer_monitor_cli list' to see available monitors."))
 }
 
 fn with_monitor<T, F>(spec: Option<&str>, mut f: F) -> Result<T, String>
@@ -1428,10 +1588,17 @@ where
     F: FnMut(&mut crate::monitor::Monitor) -> Result<T, String>,
 {
     let mut set = MonitorSet::enumerate()?;
-    if let Some("all") = spec {
+    if spec.map(|s| s.eq_ignore_ascii_case("all")).unwrap_or(false) {
         let mut last = None;
+        let mut errs = Vec::new();
         for mon in set.monitors_mut() {
-            last = Some(f(mon)?);
+            match f(mon) {
+                Ok(v) => last = Some(v),
+                Err(e) => errs.push(format!("{}: {e}", mon.description)),
+            }
+        }
+        if !errs.is_empty() {
+            return Err(errs.join("; "));
         }
         last.ok_or_else(|| "No monitors found".to_string())
     } else {
@@ -1446,9 +1613,15 @@ fn parse_optional_specifier(args: &[String]) -> Option<&str> {
 
 fn parse_relative_or_abs(s: &str, current: u32, max: u32) -> Result<u32, String> {
     if let Some(rest) = s.strip_prefix('+') {
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("Invalid relative adjustment '{s}'"));
+        }
         let delta: u32 = rest.parse().map_err(|e| format!("Invalid relative adjustment '{s}': {e}"))?;
-        Ok((current + delta).min(max))
+        Ok(current.saturating_add(delta).min(max))
     } else if let Some(rest) = s.strip_prefix('-') {
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("Invalid relative adjustment '{s}'"));
+        }
         let delta: u32 = rest.parse().map_err(|e| format!("Invalid relative adjustment '{s}': {e}"))?;
         Ok(current.saturating_sub(delta))
     } else {
@@ -1528,9 +1701,9 @@ fn format_monitor_info(mon: &mut crate::monitor::Monitor) -> Result<String, Stri
     let _ = writeln!(out, "  Power          {}", caps.acer.power);
     let _ = writeln!(out, "  Brightness     {}", caps.acer.brightness);
     let _ = writeln!(out, "  Contrast       {}", caps.acer.contrast);
-    let _ = writeln!(out, "  Volume         {}", true);
-    let _ = writeln!(out, "  Mute           {}", true);
-    let _ = writeln!(out, "  Input          {}", true);
+    let _ = writeln!(out, "  Volume         {}", caps.vcp_codes.contains(&0x62));
+    let _ = writeln!(out, "  Mute           {}", caps.vcp_codes.contains(&0x8D));
+    let _ = writeln!(out, "  Input          {}", caps.vcp_codes.contains(&0x60));
     let _ = writeln!(out, "  RefreshNum     {}", caps.acer.refresh_num);
     let _ = writeln!(out, "  OverDrive      {}", caps.acer.overdrive);
     let _ = writeln!(out, "  AimPoint       {}", caps.acer.aim_point);
@@ -1569,33 +1742,7 @@ fn format_monitor_info(mon: &mut crate::monitor::Monitor) -> Result<String, Stri
 
 fn format_monitor_info_json(mon: &mut crate::monitor::Monitor) -> Result<String, String> {
     let caps = mon.capabilities.clone();
-    let desc_escaped = mon.description.replace('"', "\\\"");
-
-    let mut out = String::new();
-    use std::fmt::Write as _;
-
-    let _ = writeln!(out, "{{");
-    let _ = writeln!(out, "  \"description\": \"{desc_escaped}\",");
-    let _ = writeln!(out, "  \"feature_flags\": {{");
-    let _ = writeln!(out, "    \"power\": {},", caps.acer.power);
-    let _ = writeln!(out, "    \"brightness\": {},", caps.acer.brightness);
-    let _ = writeln!(out, "    \"contrast\": {},", caps.acer.contrast);
-    let _ = writeln!(out, "    \"volume\": true,");
-    let _ = writeln!(out, "    \"mute\": true,");
-    let _ = writeln!(out, "    \"input\": true,");
-    let _ = writeln!(out, "    \"refresh_num\": {},", caps.acer.refresh_num);
-    let _ = writeln!(out, "    \"overdrive\": {},", caps.acer.overdrive);
-    let _ = writeln!(out, "    \"aim_point\": {},", caps.acer.aim_point);
-    let _ = writeln!(out, "    \"blue_light\": {},", caps.acer.blue_light);
-    let _ = writeln!(out, "    \"gamma\": {},", caps.acer.gamma);
-    let _ = writeln!(out, "    \"color_temp\": {},", caps.acer.color_temp);
-    let _ = writeln!(out, "    \"display_mode\": {},", caps.acer.display_mode);
-    let _ = writeln!(out, "    \"color_space\": {},", caps.acer.color_space);
-    let _ = writeln!(out, "    \"black_boost\": {}", caps.acer.black_boost);
-    let _ = writeln!(out, "  }},");
-    let _ = writeln!(out, "  \"current_values\": {{");
-
-    let mut first = true;
+    let mut current_values = serde_json::Map::new();
     for (name, code) in [
         ("brightness", 0x10u8),
         ("contrast", 0x12u8),
@@ -1606,31 +1753,44 @@ fn format_monitor_info_json(mon: &mut crate::monitor::Monitor) -> Result<String,
         ("black_boost", 0xE5u8),
         ("color_space", 0xEAu8),
     ] {
-        if !first {
-            let _ = writeln!(out, ",");
-        }
-        first = false;
-        match mon.get_vcp(code) {
-            Ok((cur, max)) => { let _ = write!(out, "    \"{name}\": {{\"current\": {cur}, \"max\": {max}}}"); }
-            Err(_) => { let _ = write!(out, "    \"{name}\": null"); }
-        }
+        let val = match mon.get_vcp(code) {
+            Ok((cur, max)) => serde_json::json!({ "current": cur, "max": max }),
+            Err(_) => serde_json::Value::Null,
+        };
+        current_values.insert(name.to_string(), val);
     }
+    let input_val = match mon.get_vcp(0x60) {
+        Ok((cur, max)) => serde_json::json!({
+            "current": cur,
+            "name": input_source_name(cur),
+            "max": max
+        }),
+        Err(_) => serde_json::Value::Null,
+    };
+    current_values.insert("input".to_string(), input_val);
 
-    match mon.get_vcp(0x60) {
-        Ok((cur, max)) => {
-            let name_str = input_source_name(cur);
-            let _ = writeln!(out, ",");
-            let _ = write!(out, "    \"input\": {{\"current\": {cur}, \"name\": \"{name_str}\", \"max\": {max}}}");
-        }
-        Err(_) => {
-            let _ = writeln!(out, ",");
-            let _ = write!(out, "    \"input\": null");
-        }
-    }
-    let _ = writeln!(out, "\n  }}");
-    let _ = writeln!(out, "}}");
-
-    Ok(out)
+    let obj = serde_json::json!({
+        "description": mon.description,
+        "feature_flags": {
+            "power": caps.acer.power,
+            "brightness": caps.acer.brightness,
+            "contrast": caps.acer.contrast,
+            "volume": caps.vcp_codes.contains(&0x62),
+            "mute": caps.vcp_codes.contains(&0x8D),
+            "input": caps.vcp_codes.contains(&0x60),
+            "refresh_num": caps.acer.refresh_num,
+            "overdrive": caps.acer.overdrive,
+            "aim_point": caps.acer.aim_point,
+            "blue_light": caps.acer.blue_light,
+            "gamma": caps.acer.gamma,
+            "color_temp": caps.acer.color_temp,
+            "display_mode": caps.acer.display_mode,
+            "color_space": caps.acer.color_space,
+            "black_boost": caps.acer.black_boost,
+        },
+        "current_values": current_values,
+    });
+    serde_json::to_string_pretty(&obj).map_err(|e| format!("JSON serialize error: {e}"))
 }
 
 fn format_vcp_scan(mon: &mut crate::monitor::Monitor) -> Result<String, String> {
@@ -1651,86 +1811,87 @@ fn format_vcp_scan(mon: &mut crate::monitor::Monitor) -> Result<String, String> 
 }
 
 fn format_vcp_scan_json(mon: &mut crate::monitor::Monitor) -> Result<String, String> {
-    let mut out = String::new();
-    use std::fmt::Write as _;
-
-    let desc_escaped = mon.description.replace('"', "\\\"");
-    let _ = writeln!(out, "{{");
-    let _ = writeln!(out, "  \"description\": \"{desc_escaped}\",");
-    let _ = writeln!(out, "  \"probe_results\": {{");
-
     let codes = [
         0x04u8, 0x06, 0x08, 0x0B, 0x10, 0x12, 0x14, 0x16, 0x18, 0x1A,
-        0x60, 0x62, 0x8D, 0xD6, 0xE2, 0xE5, 0xE7, 0xE8, 0xE9, 0xEA
+        0x60, 0x62, 0x8D, 0xD6, 0xE2, 0xE5, 0xE7, 0xE8, 0xE9, 0xEA,
     ];
-
-    for (i, &code) in codes.iter().enumerate() {
-        let comma = if i + 1 < codes.len() { "," } else { "" };
-        match mon.get_vcp(code) {
-            Ok((cur, max)) => { let _ = writeln!(out, "    \"0x{code:02X}\": {{\"current\": {cur}, \"max\": {max}}}{comma}"); }
-            Err(_) => { let _ = writeln!(out, "    \"0x{code:02X}\": null{comma}"); }
-        }
+    let mut results = serde_json::Map::new();
+    for code in codes {
+        let key = format!("0x{code:02X}");
+        let val = match mon.get_vcp(code) {
+            Ok((cur, max)) => serde_json::json!({ "current": cur, "max": max }),
+            Err(_) => serde_json::Value::Null,
+        };
+        results.insert(key, val);
     }
+    let obj = serde_json::json!({
+        "description": mon.description,
+        "probe_results": results,
+    });
+    serde_json::to_string_pretty(&obj).map_err(|e| format!("JSON serialize error: {e}"))
+}
 
-    let _ = writeln!(out, "  }}");
-    let _ = writeln!(out, "}}");
-    Ok(out)
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct MonitorProfile {
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    brightness: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contrast: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    volume: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mute: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    black_boost: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_mode: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blue_light: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gamma: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    color_temp: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overdrive: Option<u32>,
 }
 
 fn profile_save(mon: &mut crate::monitor::Monitor, path: &str) -> Result<(), String> {
-    let mut json = String::new();
-    json.push_str("{\n");
-    json.push_str(&format!("  \"description\": \"{}\",\n", mon.description.replace('"', "\\\"")));
-
-    let mut fields = Vec::new();
-    if let Ok((v, _)) = mon.get_vcp(0x10) { fields.push(format!("  \"brightness\": {v}")); }
-    if let Ok((v, _)) = mon.get_vcp(0x12) { fields.push(format!("  \"contrast\": {v}")); }
-    if let Ok((v, _)) = mon.get_vcp(0x62) { fields.push(format!("  \"volume\": {v}")); }
-    if let Ok((v, _)) = mon.get_vcp(0x8D) { fields.push(format!("  \"mute\": {}", if v == 1 { "true" } else { "false" })); }
-    if let Ok((v, _)) = mon.get_vcp(0xE5) { fields.push(format!("  \"black_boost\": {v}")); }
-    if let Ok((v, _)) = mon.get_vcp(0xE2) { fields.push(format!("  \"display_mode\": {v}")); }
-    if let Ok((v, _)) = acer::get_blue_light(mon) { fields.push(format!("  \"blue_light\": {v}")); }
-    if let Ok((v, _)) = acer::get_gamma(mon) { fields.push(format!("  \"gamma\": {v}")); }
-    if let Ok((v, _)) = acer::get_color_temp(mon) { fields.push(format!("  \"color_temp\": {v}")); }
-    if let Ok((v, _)) = acer::get_overdrive(mon) { fields.push(format!("  \"overdrive\": {v}")); }
-
-    json.push_str(&fields.join(",\n"));
-    json.push_str("\n}\n");
-
+    let profile = MonitorProfile {
+        description: Some(mon.description.clone()),
+        brightness: mon.get_vcp(0x10).ok().map(|(v, _)| v),
+        contrast: mon.get_vcp(0x12).ok().map(|(v, _)| v),
+        volume: mon.get_vcp(0x62).ok().map(|(v, _)| v),
+        mute: mon.get_vcp(0x8D).ok().map(|(v, _)| v == 1),
+        black_boost: mon.get_vcp(0xE5).ok().map(|(v, _)| v),
+        display_mode: mon.get_vcp(0xE2).ok().map(|(v, _)| v),
+        blue_light: acer::get_blue_light(mon).ok().map(|(v, _)| v),
+        gamma: acer::get_gamma(mon).ok().map(|(v, _)| v),
+        color_temp: acer::get_color_temp(mon).ok().map(|(v, _)| v),
+        overdrive: acer::get_overdrive(mon).ok().map(|(v, _)| v),
+    };
+    let json = serde_json::to_string_pretty(&profile)
+        .map_err(|e| format!("Failed to serialize profile: {e}"))?;
     std::fs::write(path, json).map_err(|e| format!("Failed to write profile to '{path}': {e}"))?;
     Ok(())
 }
 
 fn profile_load(mon: &mut crate::monitor::Monitor, path: &str) -> Result<(), String> {
     let content = std::fs::read_to_string(path).map_err(|e| format!("Failed to read profile from '{path}': {e}"))?;
+    let profile: MonitorProfile = serde_json::from_str(&content)
+        .map_err(|e| format!("Invalid profile JSON in '{path}': {e}"))?;
 
-    let parse_field = |key: &str| -> Option<u32> {
-        let pattern = format!("\"{key}\":");
-        let idx = content.find(&pattern)?;
-        let rest = content[idx + pattern.len()..].trim();
-        let val_str: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
-        val_str.parse().ok()
-    };
-
-    let parse_bool_field = |key: &str| -> Option<bool> {
-        let pattern = format!("\"{key}\":");
-        let idx = content.find(&pattern)?;
-        let rest = content[idx + pattern.len()..].trim();
-        if rest.starts_with("true") { Some(true) }
-        else if rest.starts_with("false") { Some(false) }
-        else { None }
-    };
-
-    if let Some(v) = parse_field("brightness") { acer::brightness(mon, v)?; }
-    if let Some(v) = parse_field("contrast") { acer::contrast(mon, v)?; }
-    if let Some(v) = parse_field("volume") { acer::volume(mon, v)?; }
-    if let Some(b) = parse_bool_field("mute") { acer::mute(mon, b)?; }
-    if let Some(v) = parse_field("black_boost") { acer::black_boost(mon, v)?; }
-    if let Some(v) = parse_field("display_mode") { acer::display_mode(mon, v)?; }
-    if let Some(v) = parse_field("blue_light") { acer::blue_light(mon, v)?; }
-    if let Some(v) = parse_field("gamma") { acer::gamma(mon, v)?; }
-    if let Some(v) = parse_field("color_temp") { acer::color_temp(mon, v)?; }
-    if let Some(v) = parse_field("overdrive") { acer::overdrive(mon, v)?; }
+    if let Some(v) = profile.brightness { acer::brightness(mon, v)?; }
+    if let Some(v) = profile.contrast { acer::contrast(mon, v)?; }
+    if let Some(v) = profile.volume { acer::volume(mon, v)?; }
+    if let Some(b) = profile.mute { acer::mute(mon, b)?; }
+    if let Some(v) = profile.black_boost { acer::black_boost(mon, v)?; }
+    if let Some(v) = profile.display_mode { acer::display_mode(mon, v)?; }
+    if let Some(v) = profile.blue_light { acer::blue_light(mon, v)?; }
+    if let Some(v) = profile.gamma { acer::gamma(mon, v)?; }
+    if let Some(v) = profile.color_temp { acer::color_temp(mon, v)?; }
+    if let Some(v) = profile.overdrive { acer::overdrive(mon, v)?; }
 
     Ok(())
 }
@@ -1877,27 +2038,30 @@ fn run_watch_vcp(args: Vec<String>) -> Result<String, String> {
             is_json = true;
         } else if let Some(val) = arg.strip_prefix("--interval=") {
             poll_interval_ms = val.parse().map_err(|e| format!("Invalid interval '{val}': {e}"))?;
-        } else if (arg == "--interval" || arg == "-i") && i + 1 < args.len() {
-            poll_interval_ms = args[i + 1].parse().map_err(|e| format!("Invalid interval '{}': {e}", args[i + 1]))?;
+        } else if arg == "--interval" || arg == "-i" {
+            let val = args.get(i + 1).ok_or_else(|| format!("Missing value for {arg}"))?;
+            poll_interval_ms = val.parse().map_err(|e| format!("Invalid interval '{val}': {e}"))?;
             i += 1;
         } else if let Some(val) = arg.strip_prefix("--monitor=") {
             specifier = Some(val.to_string());
-        } else if (arg == "--monitor" || arg == "-m") && i + 1 < args.len() {
-            specifier = Some(args[i + 1].clone());
+        } else if arg == "--monitor" || arg == "-m" {
+            let val = args.get(i + 1).ok_or_else(|| format!("Missing value for {arg}"))?;
+            specifier = Some(val.clone());
             i += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!("Unknown flag '{arg}' for watch-vcp"));
         } else if let Ok(code) = parse_u32(arg) {
             if code <= 0xFF {
                 explicit_codes.push(code as u8);
             } else {
                 return Err(format!("VCP code 0x{code:X} exceeds 0xFF"));
             }
-        } else {
-            if specifier.is_none() {
-                specifier = Some(arg.clone());
-            }
+        } else if specifier.is_none() {
+            specifier = Some(arg.clone());
         }
         i += 1;
     }
+    poll_interval_ms = poll_interval_ms.max(50);
 
     let mut set = MonitorSet::enumerate()?;
     let mon = set.pick_mut_by_specifier(specifier.as_deref())?;
@@ -1935,20 +2099,24 @@ fn run_watch_vcp(args: Vec<String>) -> Result<String, String> {
     }
 
     if is_json {
-        let items: Vec<String> = active_codes
+        let items: Vec<serde_json::Value> = active_codes
             .iter()
             .map(|(&c, &(cur, max))| {
-                format!(
-                    "{{\"code\":\"0x{c:02X}\",\"name\":\"{}\",\"current\":{cur},\"max\":{max}}}",
-                    vcp_name(c)
-                )
+                serde_json::json!({
+                    "code": format!("0x{c:02X}"),
+                    "name": vcp_name(c),
+                    "current": cur,
+                    "max": max,
+                })
             })
             .collect();
-        println!(
-            "{{\"event\":\"init\",\"monitor\":\"{}\",\"interval_ms\":{poll_interval_ms},\"active_codes\":[{}]}}",
-            mon.description.replace('"', "\\\""),
-            items.join(",")
-        );
+        let event = serde_json::json!({
+            "event": "init",
+            "monitor": mon.description,
+            "interval_ms": poll_interval_ms,
+            "active_codes": items,
+        });
+        println!("{}", event);
     } else {
         println!("========================================================================");
         println!("[amctl] Real-Time VCP Watcher - Monitoring '{}'", mon.description);
@@ -1980,9 +2148,16 @@ fn run_watch_vcp(args: Vec<String>) -> Result<String, String> {
                         let name = vcp_name(code);
                         let timestamp = current_time_str();
                         if is_json {
-                            println!(
-                                "{{\"event\":\"change\",\"timestamp\":\"{timestamp}\",\"code\":\"0x{code:02X}\",\"name\":\"{name}\",\"old\":{old_cur},\"new\":{new_cur},\"max\":{new_max}}}"
-                            );
+                            let ev = serde_json::json!({
+                                "event": "change",
+                                "timestamp": timestamp,
+                                "code": format!("0x{code:02X}"),
+                                "name": name,
+                                "old": old_cur,
+                                "new": new_cur,
+                                "max": new_max,
+                            });
+                            println!("{}", ev);
                         } else {
                             println!(
                                 "[{timestamp}] VCP CHANGE: 0x{code:02X} ({name}) changed: {old_cur} -> {new_cur} (max: {new_max})"
@@ -2026,7 +2201,13 @@ fn run_record_vcp(args: Vec<String>) -> Result<String, String> {
 
         let mut input = String::new();
         let stdin = io::stdin();
-        let _ = stdin.lock().read_line(&mut input);
+        match stdin.lock().read_line(&mut input) {
+            Ok(0) | Err(_) => {
+                println!("Exited VCP recorder (EOF).");
+                break;
+            }
+            Ok(_) => {}
+        }
 
         if input.trim().eq_ignore_ascii_case("q") {
             println!("Exited VCP recorder.");
@@ -2083,7 +2264,7 @@ fn run_record_vcp(args: Vec<String>) -> Result<String, String> {
 fn get_waybar_config_string() -> String {
     r#"{
   "custom/acer_monitor": {
-    "format": "󰍹 {percentage}%",
+    "format": "󰍹 {}%",
     "exec": "acer_monitor_cli get 0x10 | awk '{print $2}' | cut -d= -f2",
     "interval": 5,
     "on-scroll-up": "acer_monitor_cli brightness +5 --osd",
@@ -2200,7 +2381,7 @@ Usage:
   acer_monitor_cli colortemp <warm|normal|cool|bluelight|user> [specifier]
   acer_monitor_cli displaymode <value> [specifier]
   acer_monitor_cli colorspace <calibration_index> <space_index> [specifier]
-  acer_monitor_cli rawbank <e0|e7|e9> <selector> <value> [specifier]
+  acer_monitor_cli rawbank <bank_hex> <selector_hex> <value_hex> [specifier]
   acer_monitor_cli getbank <e0|e7|e9> <selector> [specifier]
   acer_monitor_cli get-bluelight [specifier]
   acer_monitor_cli get-gamma [specifier]

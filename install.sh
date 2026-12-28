@@ -1,149 +1,197 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
+
+TMP_BIN=""
+STAGED_BIN=""
+USE_SUDO=""
+cleanup() {
+    [ -n "$TMP_BIN" ] && rm -f "$TMP_BIN"
+    if [ -n "$STAGED_BIN" ]; then
+        if [ -n "$USE_SUDO" ]; then
+            sudo -n rm -f "$STAGED_BIN" 2>/dev/null || true
+        else
+            rm -f "$STAGED_BIN" 2>/dev/null || true
+        fi
+    fi
+}
+trap cleanup EXIT
+
+if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ]; then
+    echo "[!] Please run install.sh as your regular user (not via sudo)." >&2
+    echo "    The script calls sudo only when writing to /usr/local/bin." >&2
+    exit 1
+fi
 
 echo "================================================================"
 echo "   🚀 Installing Acer Display Center & Monitor CLI Suite (amctl)"
 echo "================================================================"
 
-# 1. Locate local release binary or download from GitHub release
+ARCH=$(uname -m)
+case "$ARCH" in
+    x86_64)
+        TRIPLE="x86_64-unknown-linux-gnu"
+        ;;
+    aarch64|arm64)
+        TRIPLE="aarch64-unknown-linux-gnu"
+        ;;
+    riscv64)
+        TRIPLE="riscv64gc-unknown-linux-gnu"
+        ;;
+    *)
+        TRIPLE=""
+        ;;
+esac
+
+# 1. Locate local release binary matching host architecture or download from GitHub release
 BIN_PATH=""
 if [ -f "target/release/acer_monitor_cli" ]; then
     BIN_PATH="target/release/acer_monitor_cli"
-elif [ -f "target/x86_64-unknown-linux-gnu/release/acer_monitor_cli" ]; then
-    BIN_PATH="target/x86_64-unknown-linux-gnu/release/acer_monitor_cli"
-elif [ -f "target/aarch64-unknown-linux-gnu/release/acer_monitor_cli" ]; then
-    BIN_PATH="target/aarch64-unknown-linux-gnu/release/acer_monitor_cli"
-elif [ -f "target/riscv64gc-unknown-linux-gnu/release/acer_monitor_cli" ]; then
-    BIN_PATH="target/riscv64gc-unknown-linux-gnu/release/acer_monitor_cli"
+elif [ -n "$TRIPLE" ] && [ -f "target/$TRIPLE/release/acer_monitor_cli" ]; then
+    BIN_PATH="target/$TRIPLE/release/acer_monitor_cli"
 fi
 
 if [ -z "$BIN_PATH" ]; then
-    ARCH=$(uname -m)
-    echo "[*] Downloading latest standalone binary for architecture ($ARCH)..."
-    TMP_BIN="/tmp/amctl-linux"
-    
-    if [ "$ARCH" = "x86_64" ]; then
-        DOWNLOAD_URL="https://github.com/sidhantjohnaind/acer-display-center/releases/latest/download/amctl-x86_64-unknown-linux-gnu"
-    elif [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then
-        DOWNLOAD_URL="https://github.com/sidhantjohnaind/acer-display-center/releases/latest/download/amctl-aarch64-unknown-linux-gnu"
-    elif [ "$ARCH" = "riscv64" ]; then
-        DOWNLOAD_URL="https://github.com/sidhantjohnaind/acer-display-center/releases/latest/download/amctl-riscv64gc-unknown-linux-gnu"
-    else
-        DOWNLOAD_URL="https://github.com/sidhantjohnaind/acer-display-center/releases/latest/download/amctl-x86_64-unknown-linux-gnu"
+    TMP_BIN=$(mktemp "${TMPDIR:-/tmp}/amctl-linux.XXXXXX")
+    if [ -n "$TRIPLE" ]; then
+        DOWNLOAD_URL="https://github.com/sidhantjohnaind/acer-display-center/releases/latest/download/amctl-$TRIPLE"
+        echo "[*] Downloading latest standalone binary for architecture ($ARCH)..."
+        if curl -sSL --show-error --fail --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --retry-delay 2 "$DOWNLOAD_URL" -o "$TMP_BIN"; then
+            chmod +x "$TMP_BIN"
+            BIN_PATH="$TMP_BIN"
+            echo "[+] Downloaded binary successfully."
+        fi
     fi
 
-    if curl -sSL --fail "$DOWNLOAD_URL" -o "$TMP_BIN" 2>/dev/null; then
-        chmod +x "$TMP_BIN"
-        BIN_PATH="$TMP_BIN"
-        echo "[+] Downloaded binary successfully."
-    else
-        echo "[*] Compiling binary locally with Cargo..."
-        cargo build --release
-        BIN_PATH="target/release/acer_monitor_cli"
+    if [ -z "$BIN_PATH" ]; then
+        if [ -f "Cargo.toml" ]; then
+            echo "[*] Compiling binary locally with Cargo..."
+            cargo build --release
+            BIN_PATH="target/release/acer_monitor_cli"
+        else
+            echo "[!] Error: No pre-built binary available/downloaded for architecture '$ARCH'." >&2
+            echo "[!] No local Cargo.toml found in $(pwd) to build from source." >&2
+            exit 1
+        fi
     fi
 fi
 
-# 2. Install binary to /usr/local/bin or ~/.local/bin
+# 2. Install binary atomically to /usr/local/bin or ~/.local/bin
+# Staging in TARGET_DIR + mv -fT replaces symlinks without following them
+# and avoids "Text file busy" when the existing binary is running.
 TARGET_DIR="/usr/local/bin"
-if [ -w "$TARGET_DIR" ]; then
-    cp "$BIN_PATH" "$TARGET_DIR/acer_monitor_cli"
-    chmod +x "$TARGET_DIR/acer_monitor_cli"
-    ln -sf "$TARGET_DIR/acer_monitor_cli" "$TARGET_DIR/amctl"
-    ln -sf "$TARGET_DIR/acer_monitor_cli" "$TARGET_DIR/amc"
-    echo "[+] Installed binary to $TARGET_DIR/amctl"
+if [ -d "$TARGET_DIR" ] && [ -w "$TARGET_DIR" ]; then
+    USE_SUDO=""
+elif command -v sudo >/dev/null 2>&1 && (sudo -n true 2>/dev/null || sudo -v 2>/dev/null); then
+    USE_SUDO="sudo"
+    $USE_SUDO mkdir -p "$TARGET_DIR"
 else
-    if command -v sudo >/dev/null 2>&1; then
-        sudo cp "$BIN_PATH" "$TARGET_DIR/acer_monitor_cli"
-        sudo chmod +x "$TARGET_DIR/acer_monitor_cli"
-        sudo ln -sf "$TARGET_DIR/acer_monitor_cli" "$TARGET_DIR/amctl"
-        sudo ln -sf "$TARGET_DIR/acer_monitor_cli" "$TARGET_DIR/amc"
-        echo "[+] Installed binary to $TARGET_DIR/amctl"
-    else
-        USER_BIN="$HOME/.local/bin"
-        mkdir -p "$USER_BIN"
-        cp "$BIN_PATH" "$USER_BIN/acer_monitor_cli"
-        chmod +x "$USER_BIN/acer_monitor_cli"
-        ln -sf "$USER_BIN/acer_monitor_cli" "$USER_BIN/amctl"
-        ln -sf "$USER_BIN/acer_monitor_cli" "$USER_BIN/amc"
-        echo "[+] Installed binary to $USER_BIN/amctl"
+    USE_SUDO=""
+    TARGET_DIR="$HOME/.local/bin"
+    mkdir -p "$TARGET_DIR"
+fi
+
+STAGED_BIN=$($USE_SUDO mktemp "$TARGET_DIR/.acer_monitor_cli.XXXXXX")
+$USE_SUDO install -m 755 "$BIN_PATH" "$STAGED_BIN"
+$USE_SUDO mv -fT "$STAGED_BIN" "$TARGET_DIR/acer_monitor_cli"
+STAGED_BIN=""
+$USE_SUDO ln -sfn "$TARGET_DIR/acer_monitor_cli" "$TARGET_DIR/amctl"
+$USE_SUDO ln -sfn "$TARGET_DIR/acer_monitor_cli" "$TARGET_DIR/amc"
+INSTALLED_AMCTL="$TARGET_DIR/amctl"
+echo "[+] Installed binary to $INSTALLED_AMCTL"
+
+# 3. Ensure i2c-dev module is loaded and user is in i2c group
+TARGET_USER="${USER:-$(id -un)}"
+if [ -n "$USE_SUDO" ] || [ "$(id -u)" -eq 0 ]; then
+    if ! grep -q "^i2c_dev " /proc/modules 2>/dev/null; then
+        $USE_SUDO modprobe i2c-dev || true
+        if ! grep -qxF "i2c-dev" /etc/modules-load.d/i2c-dev.conf 2>/dev/null; then
+            echo "i2c-dev" | $USE_SUDO tee -a /etc/modules-load.d/i2c-dev.conf >/dev/null 2>&1 || true
+        fi
+    fi
+    if getent group i2c >/dev/null 2>&1 && ! id -nG "$TARGET_USER" 2>/dev/null | grep -qw i2c; then
+        $USE_SUDO usermod -aG i2c "$TARGET_USER" 2>/dev/null || true
+        echo "[!] Added '$TARGET_USER' to group 'i2c'. Log out and back in for group changes to apply."
     fi
 fi
 
-# 3. Ensure i2c-dev module is loaded and udev permission is configured
-if command -v sudo >/dev/null 2>&1; then
-    if ! lsmod | grep -q "i2c_dev"; then
-        sudo modprobe i2c-dev || true
-        echo "i2c-dev" | sudo tee -a /etc/modules-load.d/i2c-dev.conf >/dev/null 2>&1 || true
-    fi
-    # Add current user to i2c group if group exists
-    sudo usermod -aG i2c "$USER" 2>/dev/null || true
-fi
-
-# 4. Configure Linux Systemd User Startup Service
-SYSTEMD_USER_DIR="$HOME/.config/systemd/user"
-mkdir -p "$SYSTEMD_USER_DIR"
-cat << 'EOF' > "$SYSTEMD_USER_DIR/acer-display-center.service"
+# 4. Configure Linux Systemd User Startup Service (preferred over XDG autostart when available)
+SYSTEMD_ENABLED=0
+if command -v systemctl >/dev/null 2>&1; then
+    XDG_CFG="${XDG_CONFIG_HOME:-$HOME/.config}"
+    case "$XDG_CFG" in /*) ;; *) XDG_CFG="$HOME/.config" ;; esac
+    SYSTEMD_USER_DIR="$XDG_CFG/systemd/user"
+    mkdir -p "$SYSTEMD_USER_DIR"
+    cat << EOF > "$SYSTEMD_USER_DIR/acer-display-center.service"
 [Unit]
 Description=Acer Display Center IPC & Background Daemon
 After=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/amctl tray
+ExecStart="$INSTALLED_AMCTL" tray
 Restart=on-failure
 RestartSec=3
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target
 EOF
-
-if command -v systemctl >/dev/null 2>&1; then
-    systemctl --user daemon-reload || true
-    systemctl --user enable --now acer-display-center.service || true
-    echo "[+] Configured and started systemd user service (acer-display-center.service)"
+    if systemctl --user daemon-reload 2>/dev/null; then
+        systemctl --user reenable acer-display-center.service || true
+        systemctl --user restart acer-display-center.service || true
+        SYSTEMD_ENABLED=1
+        echo "[+] Configured and restarted systemd user service (acer-display-center.service)"
+    fi
 fi
 
-# 5. Configure XDG Autostart Desktop Entry (for non-systemd desktop sessions)
-AUTOSTART_DIR="$HOME/.config/autostart"
-mkdir -p "$AUTOSTART_DIR"
-cat << 'EOF' > "$AUTOSTART_DIR/acer-display-center.desktop"
+# 5. Configure XDG Autostart Desktop Entry only for non-systemd desktop sessions
+XDG_CFG="${XDG_CONFIG_HOME:-$HOME/.config}"
+case "$XDG_CFG" in /*) ;; *) XDG_CFG="$HOME/.config" ;; esac
+AUTOSTART_DIR="$XDG_CFG/autostart"
+if [ "$SYSTEMD_ENABLED" -eq 0 ]; then
+    mkdir -p "$AUTOSTART_DIR"
+    cat << EOF > "$AUTOSTART_DIR/acer-display-center.desktop"
 [Desktop Entry]
 Type=Application
 Name=Acer Display Center Tray Daemon
 Comment=Acer Monitor Control Background Tray & Quick Settings
-Exec=amctl tray
+Exec="$INSTALLED_AMCTL" tray
 Icon=display
 Terminal=false
 Categories=Utility;Settings;
 X-GNOME-Autostart-enabled=true
 EOF
-echo "[+] Created XDG autostart entry (~/.config/autostart/acer-display-center.desktop)"
+    echo "[+] Created XDG autostart entry ($AUTOSTART_DIR/acer-display-center.desktop)"
+else
+    rm -f "$AUTOSTART_DIR/acer-display-center.desktop"
+fi
 
 # 6. Install Desktop App Launchers (GUI and Tray)
-APP_DIR="$HOME/.local/share/applications"
+XDG_DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
+case "$XDG_DATA" in /*) ;; *) XDG_DATA="$HOME/.local/share" ;; esac
+APP_DIR="$XDG_DATA/applications"
 mkdir -p "$APP_DIR"
-cat << 'EOF' > "$APP_DIR/acer-display-center.desktop"
+cat << EOF > "$APP_DIR/acer-display-center.desktop"
 [Desktop Entry]
 Type=Application
 Name=Acer Display Center
 Comment=Acer Monitor Quick Settings & System Tray
-Exec=amctl gui
+Exec="$INSTALLED_AMCTL" gui
 Icon=display
 Terminal=false
 Categories=Utility;Settings;HardwareSettings;
 EOF
 
-cat << 'EOF' > "$APP_DIR/acer-display-center-tray.desktop"
+cat << EOF > "$APP_DIR/acer-display-center-tray.desktop"
 [Desktop Entry]
 Type=Application
 Name=Acer Display Center (Tray Only)
 Comment=Acer Monitor Background System Tray Daemon
-Exec=amctl tray
+Exec="$INSTALLED_AMCTL" tray
 Icon=display
 Terminal=false
 Categories=Utility;Settings;
 EOF
-echo "[+] Created Application Launchers (GUI & Tray) in ~/.local/share/applications"
+echo "[+] Created Application Launchers (GUI & Tray) in $APP_DIR"
 
 echo ""
 echo "================================================================"

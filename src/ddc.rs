@@ -133,7 +133,8 @@ pub unsafe fn GetVCPFeatureAndVCPFeatureReply(
     _hMonitor: HANDLE,
     _bVCPCode: u8,
     _pvct: *mut DWORD,
-    _pvcp: *mut DWORD,
+    _pdwCurrentValue: *mut DWORD,
+    _pdwMaximumValue: *mut DWORD,
 ) -> BOOL { 0 }
 
 #[cfg(not(windows))]

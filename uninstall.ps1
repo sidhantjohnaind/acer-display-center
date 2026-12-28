@@ -7,10 +7,14 @@ Stop-Process -Name "acer_monitor_cli" -Force -ErrorAction SilentlyContinue
 Stop-Process -Name "amctl" -Force -ErrorAction SilentlyContinue
 Stop-Process -Name "acer_display_center" -Force -ErrorAction SilentlyContinue
 
-# Stop background PowerShell tray scripts if active
-Get-Process powershell -ErrorAction SilentlyContinue | Where-Object {
-    $_.MainWindowTitle -eq "" -and $_.Id -ne $PID
-} | Stop-Process -Force -ErrorAction SilentlyContinue
+# Stop background PowerShell tray scripts belonging to Acer Monitor only
+Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe' OR Name = 'pwsh.exe'" -ErrorAction SilentlyContinue | Where-Object {
+    $_.ProcessId -ne $PID -and $_.CommandLine -and (
+        $_.CommandLine -match "acer_monitor_cli|acer-display-center|amctl"
+    )
+} | ForEach-Object {
+    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+}
 
 # 2. Unregister Windows Task Scheduler jobs
 Write-Host "[*] Removing Task Scheduler background tasks..." -ForegroundColor Yellow

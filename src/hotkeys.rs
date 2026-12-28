@@ -38,8 +38,8 @@ pub const ACTION_TEMPLATES: &[ShortcutActionTemplate] = &[
     ShortcutActionTemplate { label: "Volume +10%", description: "Increases monitor speaker volume", command: &["volume", "+10", "--osd"], default_key: "RIGHT" },
     ShortcutActionTemplate { label: "Volume -10%", description: "Decreases monitor speaker volume", command: &["volume", "-10", "--osd"], default_key: "LEFT" },
     ShortcutActionTemplate { label: "Toggle Audio Mute", description: "Mutes or unmutes monitor audio", command: &["mute", "toggle", "--osd"], default_key: "X" },
-    ShortcutActionTemplate { label: "AimPoint Crosshair Toggle", description: "Toggles hardware AimPoint crosshair on/off", command: &["aim", "1"], default_key: "P" },
-    ShortcutActionTemplate { label: "FPS / Hz HUD Counter Toggle", description: "Toggles on-screen refresh rate counter", command: &["refreshnum", "on"], default_key: "F" },
+    ShortcutActionTemplate { label: "AimPoint Crosshair Cycle", description: "Cycles hardware AimPoint crosshair mode", command: &["aim", "next"], default_key: "P" },
+    ShortcutActionTemplate { label: "FPS / Hz HUD Counter Toggle", description: "Toggles on-screen refresh rate counter", command: &["refreshnum", "toggle"], default_key: "F" },
     ShortcutActionTemplate { label: "Switch Input to DisplayPort", description: "Switches video input to DP", command: &["input", "dp"], default_key: "1" },
     ShortcutActionTemplate { label: "Switch Input to HDMI 1", description: "Switches video input to HDMI 1", command: &["input", "hdmi1"], default_key: "2" },
     ShortcutActionTemplate { label: "Switch Input to HDMI 2", description: "Switches video input to HDMI 2", command: &["input", "hdmi2"], default_key: "3" },
@@ -115,6 +115,21 @@ impl Default for HotkeyConfig {
     }
 }
 
+fn atomic_write_file(path: &std::path::Path, content: &str) -> Result<(), String> {
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let tmp = parent.join(format!(
+        ".{}.tmp.{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("config"),
+        std::process::id()
+    ));
+    std::fs::write(&tmp, content).map_err(|e| format!("Failed to write '{}': {e}", tmp.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Failed to replace '{}': {e}", path.display()));
+    }
+    Ok(())
+}
+
 impl HotkeyConfig {
     pub fn config_path() -> PathBuf {
         #[cfg(windows)]
@@ -127,10 +142,12 @@ impl HotkeyConfig {
         }
         #[cfg(not(windows))]
         {
-            let base = std::env::var("XDG_CONFIG_HOME")
+            let xdg = std::env::var("XDG_CONFIG_HOME")
+                .ok()
                 .map(PathBuf::from)
-                .or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join(".config")));
-            if let Ok(cfg_dir) = base {
+                .filter(|p| !p.as_os_str().is_empty() && p.is_absolute());
+            let base = xdg.or_else(|| std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".config")));
+            if let Some(cfg_dir) = base {
                 let p = cfg_dir.join("acer_monitor_cli").join("hotkeys.json");
                 if let Some(parent) = p.parent() {
                     let _ = std::fs::create_dir_all(parent);
@@ -143,22 +160,38 @@ impl HotkeyConfig {
 
     pub fn load() -> Self {
         let path = Self::config_path();
-        if let Ok(data) = std::fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str::<Self>(&data) {
-                return cfg;
+        match std::fs::read_to_string(&path) {
+            Ok(data) => match serde_json::from_str::<Self>(&data) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    // Never overwrite a malformed/partially-written file with defaults
+                    eprintln!("Warning: Failed to parse '{}': {e}. Using defaults in memory.", path.display());
+                    Self::default()
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let def = Self::default();
+                let _ = def.save();
+                def
+            }
+            Err(e) => {
+                eprintln!("Warning: Failed to read '{}': {e}. Using defaults in memory.", path.display());
+                Self::default()
             }
         }
-        let def = Self::default();
-        let _ = def.save();
-        def
     }
 
     pub fn save(&self) -> Result<(), String> {
         let path = Self::config_path();
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&path, json).map_err(|e| e.to_string())?;
+        atomic_write_file(&path, &json)?;
         #[cfg(target_os = "linux")]
-        sync_gnome_shortcuts(self);
+        {
+            let cfg_clone = self.clone();
+            std::thread::spawn(move || {
+                sync_gnome_shortcuts(&cfg_clone);
+            });
+        }
         Ok(())
     }
 
@@ -212,7 +245,19 @@ impl HotkeyBinding {
             "LEFT" => "Left".to_string(),
             "RIGHT" => "Right".to_string(),
             "SPACE" => "space".to_string(),
-            s if s.starts_with('F') && s[1..].chars().all(|c| c.is_ascii_digit()) => s.to_string(),
+            "ESC" | "ESCAPE" => "Escape".to_string(),
+            "ENTER" | "RETURN" => "Return".to_string(),
+            "TAB" => "Tab".to_string(),
+            "HOME" => "Home".to_string(),
+            "END" => "End".to_string(),
+            "PGUP" | "PAGEUP" => "Page_Up".to_string(),
+            "PGDN" | "PAGEDOWN" => "Page_Down".to_string(),
+            "-" | "MINUS" => "minus".to_string(),
+            "=" | "PLUS" | "EQUAL" => "equal".to_string(),
+            "," | "COMMA" => "comma".to_string(),
+            "." | "PERIOD" => "period".to_string(),
+            "/" | "SLASH" => "slash".to_string(),
+            s if s.len() > 1 && s.starts_with('F') && s[1..].chars().all(|c| c.is_ascii_digit()) => s.to_string(),
             s if s.len() == 1 => s.to_ascii_lowercase(),
             _ => self.key.clone(),
         };
@@ -229,29 +274,56 @@ impl HotkeyBinding {
         m
     }
 
-    pub fn win32_vk(&self) -> u32 {
-        match self.key.to_ascii_uppercase().as_str() {
-            "UP" => 0x26,
-            "DOWN" => 0x28,
-            "LEFT" => 0x25,
-            "RIGHT" => 0x27,
-            "SPACE" => 0x20,
-            "F1" => 0x70,
-            "F2" => 0x71,
-            "F3" => 0x72,
-            "F4" => 0x73,
-            "F5" => 0x74,
-            "F6" => 0x75,
-            "F7" => 0x76,
-            "F8" => 0x77,
-            "F9" => 0x78,
-            "F10" => 0x79,
-            "F11" => 0x7A,
-            "F12" => 0x7B,
-            s if s.len() == 1 => s.chars().next().unwrap() as u32,
-            _ => 'M' as u32,
+    pub fn win32_vk(&self) -> Option<u32> {
+        let upper = self.key.trim().to_ascii_uppercase();
+        match upper.as_str() {
+            "UP" => Some(0x26),
+            "DOWN" => Some(0x28),
+            "LEFT" => Some(0x25),
+            "RIGHT" => Some(0x27),
+            "SPACE" => Some(0x20),
+            "ENTER" | "RETURN" => Some(0x0D),
+            "TAB" => Some(0x09),
+            "ESC" | "ESCAPE" => Some(0x1B),
+            "HOME" => Some(0x24),
+            "END" => Some(0x23),
+            "PGUP" | "PAGEUP" => Some(0x21),
+            "PGDN" | "PAGEDOWN" => Some(0x22),
+            "INSERT" | "INS" => Some(0x2D),
+            "DELETE" | "DEL" => Some(0x2E),
+            "-" | "MINUS" => Some(0xBD),
+            "=" | "PLUS" | "EQUAL" => Some(0xBB),
+            "," | "COMMA" => Some(0xBC),
+            "." | "PERIOD" => Some(0xBE),
+            "/" | "SLASH" => Some(0xBF),
+            "F1" => Some(0x70),
+            "F2" => Some(0x71),
+            "F3" => Some(0x72),
+            "F4" => Some(0x73),
+            "F5" => Some(0x74),
+            "F6" => Some(0x75),
+            "F7" => Some(0x76),
+            "F8" => Some(0x77),
+            "F9" => Some(0x78),
+            "F10" => Some(0x79),
+            "F11" => Some(0x7A),
+            "F12" => Some(0x7B),
+            s if s.len() == 1 => {
+                let b = s.as_bytes()[0];
+                if b.is_ascii_uppercase() || b.is_ascii_digit() {
+                    Some(u32::from(b))
+                } else {
+                    None
+                }
+            }
+            _ => None,
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 #[cfg(target_os = "linux")]
@@ -278,7 +350,12 @@ pub fn sync_gnome_shortcuts(config: &HotkeyConfig) {
             .iter()
             .map(|b| {
                 let name = format!("Acer Display Center: {}", b.name);
-                let cmd = format!("{exe} {}", b.command.join(" "));
+                let mut parts = Vec::with_capacity(b.command.len() + 1);
+                parts.push(shell_quote(&exe));
+                for arg in &b.command {
+                    parts.push(shell_quote(arg));
+                }
+                let cmd = parts.join(" ");
                 let accel = b.to_gnome_accel();
                 (name, cmd, accel)
             })
@@ -310,7 +387,46 @@ s.set_strv("custom-keybindings", paths)
 Gio.Settings.sync()
 "#;
 
-    let _ = std::process::Command::new("python3")
+    if let Ok(out) = std::process::Command::new("python3")
         .args(&["-c", script, &entries_json])
-        .output();
+        .output()
+    {
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            if !err.trim().is_empty() {
+                eprintln!("Warning: GNOME shortcut sync failed: {}", err.trim());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk(key: &str) -> HotkeyBinding {
+        HotkeyBinding {
+            name: "t".into(),
+            description: "t".into(),
+            mod_ctrl: true,
+            mod_alt: true,
+            mod_shift: false,
+            mod_win: false,
+            key: key.into(),
+            command: vec!["gui".into()],
+        }
+    }
+
+    #[test]
+    fn gnome_accel_and_win32_vk_handle_edge_keys() {
+        assert_eq!(mk("F").to_gnome_accel(), "<Primary><Alt>f");
+        assert_eq!(mk("F12").to_gnome_accel(), "<Primary><Alt>F12");
+        assert_eq!(mk("-").to_gnome_accel(), "<Primary><Alt>minus");
+        assert_eq!(mk("F").win32_vk(), Some(b'F' as u32));
+        assert_eq!(mk("-").win32_vk(), Some(0xBD));
+        assert_eq!(mk("ESC").win32_vk(), Some(0x1B));
+        assert_eq!(mk("UNKNOWN_KEY").win32_vk(), None);
+        #[cfg(target_os = "linux")]
+        assert_eq!(shell_quote("a'b c"), "'a'\\''b c'");
+    }
 }

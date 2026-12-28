@@ -78,7 +78,13 @@ impl ActiveAppRuleStatus {
 
     pub fn save(&self) {
         if let Ok(json) = serde_json::to_string(self) {
-            let _ = std::fs::write(Self::status_path(), json);
+            let p = Self::status_path();
+            let tmp = p.with_extension(format!("json.tmp.{}", std::process::id()));
+            if std::fs::write(&tmp, json).is_ok() {
+                if std::fs::rename(&tmp, &p).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
         }
     }
 
@@ -127,10 +133,12 @@ impl AppRulesConfig {
         }
         #[cfg(not(windows))]
         {
-            let base = std::env::var("XDG_CONFIG_HOME")
+            let xdg = std::env::var("XDG_CONFIG_HOME")
+                .ok()
                 .map(PathBuf::from)
-                .or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join(".config")));
-            if let Ok(cfg_dir) = base {
+                .filter(|p| !p.as_os_str().is_empty() && p.is_absolute());
+            let base = xdg.or_else(|| std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".config")));
+            if let Some(cfg_dir) = base {
                 let p = cfg_dir.join("acer_monitor_cli").join("app_rules.json");
                 if let Some(parent) = p.parent() {
                     let _ = std::fs::create_dir_all(parent);
@@ -147,22 +155,32 @@ impl AppRulesConfig {
             .and_then(|m| m.modified().ok())
     }
 
-    pub fn load() -> Self {
+    pub fn load_checked() -> Result<Self, String> {
         let p = Self::config_path();
-        if let Ok(data) = std::fs::read_to_string(&p) {
-            if let Ok(cfg) = serde_json::from_str::<Self>(&data) {
-                return cfg;
-            }
+        match std::fs::read_to_string(&p) {
+            Ok(data) => serde_json::from_str::<Self>(&data)
+                .map_err(|e| format!("Failed to parse '{}': {e}", p.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("Failed to read '{}': {e}", p.display())),
         }
-        Self::default()
+    }
+
+    pub fn load() -> Self {
+        Self::load_checked().unwrap_or_default()
     }
 
     pub fn save(&self) -> Result<(), String> {
         let p = Self::config_path();
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("Failed to serialize app rules: {e}"))?;
-        std::fs::write(&p, json)
-            .map_err(|e| format!("Failed to write {}: {e}", p.display()))
+        let tmp = p.with_extension(format!("json.tmp.{}", std::process::id()));
+        std::fs::write(&tmp, json)
+            .map_err(|e| format!("Failed to write {}: {e}", tmp.display()))?;
+        if let Err(e) = std::fs::rename(&tmp, &p) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("Failed to replace {}: {e}", p.display()));
+        }
+        Ok(())
     }
 }
 
@@ -173,16 +191,17 @@ pub fn normalize_exe_input(raw: &str) -> Option<(String, Option<String>)> {
         return None;
     }
     let has_sep = trimmed.contains('\\') || trimmed.contains('/');
-    let path_obj = std::path::Path::new(trimmed);
-    let file_name = path_obj
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| trimmed.to_string());
-    if file_name.is_empty() {
+    let file_name = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if file_name.is_empty() || file_name.ends_with(':') {
         return None;
     }
     #[cfg(windows)]
-    let exe_name = if !file_name.to_ascii_lowercase().ends_with(".exe") {
+    let exe_name = if !file_name.contains('.') {
         format!("{file_name}.exe")
     } else {
         file_name
@@ -278,7 +297,33 @@ pub fn snapshot_running_exes() -> HashSet<String> {
             for ent in entries.flatten() {
                 let name = ent.file_name();
                 if name.to_string_lossy().chars().all(|c| c.is_ascii_digit()) {
-                    if let Ok(comm) = std::fs::read_to_string(ent.path().join("comm")) {
+                    let p = ent.path();
+                    // Prefer /proc/<pid>/exe to avoid the 15-byte /proc/<pid>/comm truncation
+                    if let Ok(target) = std::fs::read_link(p.join("exe")) {
+                        let s = target.to_string_lossy();
+                        let cleaned = s.strip_suffix(" (deleted)").unwrap_or(&s);
+                        if let Some(base) = std::path::Path::new(cleaned).file_name() {
+                            let b = base.to_string_lossy().to_ascii_lowercase();
+                            if !b.is_empty() {
+                                set.insert(b);
+                                set.insert(cleaned.to_ascii_lowercase());
+                                continue;
+                            }
+                        }
+                    }
+                    if let Ok(cmdline) = std::fs::read(p.join("cmdline")) {
+                        if let Some(first) = cmdline.split(|&b| b == 0).next().filter(|s| !s.is_empty()) {
+                            let arg0 = String::from_utf8_lossy(first);
+                            if let Some(base) = arg0.rsplit('/').next().filter(|s| !s.is_empty()) {
+                                set.insert(base.to_ascii_lowercase());
+                                if arg0.contains('/') {
+                                    set.insert(arg0.to_ascii_lowercase());
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    if let Ok(comm) = std::fs::read_to_string(p.join("comm")) {
                         let c = comm.trim().to_ascii_lowercase();
                         if !c.is_empty() {
                             set.insert(c);
@@ -324,7 +369,8 @@ pub fn list_visible_running_apps() -> Vec<RunningAppInfo> {
             if actual_len <= 0 {
                 return 1;
             }
-            let title = String::from_utf16_lossy(&title_buf[..actual_len as usize]).trim().to_string();
+            let title_slice_len = (actual_len as usize).min(title_buf.len());
+            let title = String::from_utf16_lossy(&title_buf[..title_slice_len]).trim().to_string();
             if title.is_empty() {
                 return 1;
             }
@@ -348,7 +394,8 @@ pub fn list_visible_running_apps() -> Vec<RunningAppInfo> {
             if ok == 0 || path_len == 0 {
                 return 1;
             }
-            let full_path = String::from_utf16_lossy(&path_buf[..path_len as usize]);
+            let path_slice_len = (path_len as usize).min(path_buf.len());
+            let full_path = String::from_utf16_lossy(&path_buf[..path_slice_len]);
             let exe_name = std::path::Path::new(&full_path)
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
@@ -391,14 +438,21 @@ pub fn list_visible_running_apps() -> Vec<RunningAppInfo> {
 
     #[cfg(target_os = "macos")]
     {
+        let script = r#"
+tell application "System Events"
+    set names to name of every process whose background only is false
+end tell
+set AppleScript's text item delimiters to linefeed
+return names as text
+"#;
         if let Ok(out) = std::process::Command::new("osascript")
-            .args(["-e", "tell application \"System Events\" to get name of every process whose background only is false"])
+            .args(["-e", script])
             .output()
         {
             if out.status.success() {
                 let txt = String::from_utf8_lossy(&out.stdout);
                 let mut seen = HashSet::new();
-                for item in txt.split(',') {
+                for item in txt.lines() {
                     let name = item.trim();
                     if !name.is_empty() && seen.insert(name.to_ascii_lowercase()) {
                         results.push(RunningAppInfo {
@@ -417,6 +471,9 @@ pub fn list_visible_running_apps() -> Vec<RunningAppInfo> {
     {
         let mut seen = HashSet::new();
         for name in snapshot_running_exes() {
+            if name.contains('/') {
+                continue;
+            }
             if seen.insert(name.clone()) {
                 results.push(RunningAppInfo {
                     exe_name: name.clone(),
@@ -530,21 +587,29 @@ pub fn browse_exe_dialog() -> Option<String> {
     }
 }
 
-fn detect_current_mode_name() -> Option<String> {
+fn resolve_target_monitor_idx() -> Option<usize> {
+    let mut set = crate::monitor::MonitorSet::enumerate().ok()?;
+    let list = set.monitors_mut();
+    if list.is_empty() {
+        return None;
+    }
+    Some(
+        list.iter()
+            .position(|m| {
+                let desc = m.description.to_ascii_lowercase();
+                desc.contains("acer") || desc.contains("vg271") || desc.contains("nitro")
+            })
+            .unwrap_or(0),
+    )
+}
+
+fn detect_current_mode_name(target_idx: Option<usize>) -> Option<String> {
     if crate::hdr::get_os_hdr() {
         return Some("HDR".to_string());
     }
     if let Ok(mut set) = crate::monitor::MonitorSet::enumerate() {
-        let acer_idx = {
-            let list = set.monitors_mut();
-            list.iter()
-                .position(|m| {
-                    let desc = m.description.to_ascii_lowercase();
-                    desc.contains("acer") || desc.contains("vg271") || desc.contains("nitro")
-                })
-                .unwrap_or(0)
-        };
-        if let Some(mon) = set.monitors_mut().get_mut(acer_idx) {
+        let idx = target_idx.unwrap_or(0);
+        if let Some(mon) = set.monitors_mut().get_mut(idx) {
             if let Ok((dm, _)) = mon.get_vcp(0xE2) {
                 let name = match dm {
                     0 => "User",
@@ -564,38 +629,76 @@ fn detect_current_mode_name() -> Option<String> {
     None
 }
 
-pub fn apply_mode_name(mode: &str) {
+pub fn apply_mode_name(mode: &str, target_idx: Option<usize>) {
     let cmd = mode_to_preset_cmd(mode);
-    let _ = crate::cli::dispatch_command(vec!["preset".to_string(), cmd.to_string()]);
+    let mut args = vec!["preset".to_string(), cmd.to_string()];
+    if let Some(idx) = target_idx {
+        args.push(idx.to_string());
+    }
+    let _ = crate::cli::dispatch_command(args);
 }
 
-pub fn apply_rule_overrides(brightness: Option<u32>, bluelight: Option<u32>) {
+pub fn apply_rule_overrides(brightness: Option<u32>, bluelight: Option<u32>, target_idx: Option<usize>, is_hdr: bool) {
     if brightness.is_none() && bluelight.is_none() {
         return;
     }
     std::thread::sleep(std::time::Duration::from_millis(250));
-    if let Some(b) = brightness {
-        let _ = crate::cli::dispatch_command(vec!["brightness".to_string(), b.min(100).to_string()]);
+    if !is_hdr {
+        if let Some(b) = brightness {
+            let mut args = vec!["brightness".to_string(), b.min(100).to_string()];
+            if let Some(idx) = target_idx {
+                args.push(idx.to_string());
+            }
+            let _ = crate::cli::dispatch_command(args);
+        }
     }
     if let Some(bl) = bluelight {
-        let _ = crate::cli::dispatch_command(vec!["bluelight".to_string(), bl.min(4).to_string()]);
+        let mut args = vec!["bluelight".to_string(), bl.min(4).to_string()];
+        if let Some(idx) = target_idx {
+            args.push(idx.to_string());
+        }
+        let _ = crate::cli::dispatch_command(args);
     }
 }
 
+fn rule_matches_snapshot(rule: &AppModeRule, snapshot: &HashSet<String>) -> bool {
+    if let Some(path) = &rule.exe_path {
+        let pl = path.trim().to_ascii_lowercase();
+        if !pl.is_empty() && snapshot.contains(&pl) {
+            return true;
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            if !pl.is_empty() {
+                return false;
+            }
+        }
+    }
+    let key = rule.exe_name.trim().to_ascii_lowercase();
+    !key.is_empty() && snapshot.contains(&key)
+}
+
+static WATCHER_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn spawn_watcher_thread(exit_flag: Option<&'static std::sync::atomic::AtomicBool>) {
     use std::sync::atomic::Ordering;
+    if WATCHER_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
     std::thread::spawn(move || {
         ActiveAppRuleStatus::clear();
         let mut cached_mtime = AppRulesConfig::config_mtime();
         let mut config = AppRulesConfig::load();
         let mut prev_running = snapshot_running_exes();
-        let mut active_rules: Vec<(String, String, Option<String>)> = Vec::new();
+        let mut active_rules: Vec<(String, String)> = Vec::new();
+        let mut pre_rule_mode: Option<String> = None;
 
         loop {
             std::thread::sleep(std::time::Duration::from_millis(1500));
             if let Some(flag) = exit_flag {
                 if flag.load(Ordering::SeqCst) {
                     ActiveAppRuleStatus::clear();
+                    WATCHER_STARTED.store(false, Ordering::SeqCst);
                     break;
                 }
             }
@@ -603,7 +706,10 @@ pub fn spawn_watcher_thread(exit_flag: Option<&'static std::sync::atomic::Atomic
             let mtime = AppRulesConfig::config_mtime();
             if mtime != cached_mtime {
                 cached_mtime = mtime;
-                config = AppRulesConfig::load();
+                // Keep previous config in memory on transient read/parse failure
+                if let Ok(fresh) = AppRulesConfig::load_checked() {
+                    config = fresh;
+                }
             }
 
             if !config.enabled || config.rules.is_empty() {
@@ -611,6 +717,7 @@ pub fn spawn_watcher_thread(exit_flag: Option<&'static std::sync::atomic::Atomic
                     ActiveAppRuleStatus::clear();
                 }
                 active_rules.clear();
+                pre_rule_mode = None;
                 prev_running.clear();
                 continue;
             }
@@ -621,6 +728,8 @@ pub fn spawn_watcher_thread(exit_flag: Option<&'static std::sync::atomic::Atomic
                 continue;
             }
 
+            let target_idx = resolve_target_monitor_idx();
+
             // 1. Detect newly launched executables matching enabled rules
             for rule in &config.rules {
                 if !rule.enabled {
@@ -630,17 +739,16 @@ pub fn spawn_watcher_thread(exit_flag: Option<&'static std::sync::atomic::Atomic
                 if key.is_empty() {
                     continue;
                 }
-                if current_running.contains(&key) && !prev_running.contains(&key) {
-                    let prev_mode = if rule.on_exit.eq_ignore_ascii_case("Previous") {
-                        detect_current_mode_name()
-                    } else {
-                        None
-                    };
-                    if !active_rules.iter().any(|(k, _, _)| k == &key) {
-                        active_rules.push((key, rule.exe_name.clone(), prev_mode));
+                if rule_matches_snapshot(rule, &current_running) && !rule_matches_snapshot(rule, &prev_running) {
+                    if active_rules.is_empty() {
+                        pre_rule_mode = detect_current_mode_name(target_idx);
                     }
-                    apply_mode_name(&rule.mode);
-                    apply_rule_overrides(rule.brightness, rule.bluelight);
+                    if !active_rules.iter().any(|(k, _)| k == &key) {
+                        active_rules.push((key, rule.exe_name.clone()));
+                    }
+                    let is_hdr = mode_to_preset_cmd(&rule.mode) == "hdr";
+                    apply_mode_name(&rule.mode, target_idx);
+                    apply_rule_overrides(rule.brightness, rule.bluelight, target_idx, is_hdr);
                     ActiveAppRuleStatus {
                         exe_name: rule.exe_name.clone(),
                         mode: rule.mode.clone(),
@@ -651,35 +759,33 @@ pub fn spawn_watcher_thread(exit_flag: Option<&'static std::sync::atomic::Atomic
 
             // 2. Detect exited executables that have an on_exit restore action
             let mut still_active = Vec::with_capacity(active_rules.len());
-            let mut had_exit = false;
-            for (exe_key, exe_display, saved_prev) in active_rules.drain(..) {
-                if current_running.contains(&exe_key) {
-                    still_active.push((exe_key, exe_display, saved_prev));
+            let mut exited_rules = Vec::new();
+            for (exe_key, exe_display) in active_rules.drain(..) {
+                let matching_rule = config
+                    .rules
+                    .iter()
+                    .find(|r| r.enabled && r.exe_name.trim().to_ascii_lowercase() == exe_key);
+                let still_running = matching_rule
+                    .map(|r| rule_matches_snapshot(r, &current_running))
+                    .unwrap_or_else(|| current_running.contains(&exe_key));
+                if still_running {
+                    still_active.push((exe_key, exe_display));
                 } else {
-                    had_exit = true;
-                    if let Some(rule) = config
-                        .rules
-                        .iter()
-                        .find(|r| r.enabled && r.exe_name.trim().to_ascii_lowercase() == exe_key)
-                    {
-                        if rule.on_exit.eq_ignore_ascii_case("Previous") {
-                            if let Some(prev) = saved_prev {
-                                apply_mode_name(&prev);
-                            }
-                        } else if !rule.on_exit.eq_ignore_ascii_case("Keep") {
-                            apply_mode_name(&rule.on_exit);
-                        }
-                    }
+                    exited_rules.push(exe_key);
                 }
             }
             active_rules = still_active;
-            if had_exit {
-                if let Some((_, last_exe, _)) = active_rules.last() {
+
+            if !exited_rules.is_empty() {
+                if let Some((last_key, _)) = active_rules.last() {
                     if let Some(rule) = config
                         .rules
                         .iter()
-                        .find(|r| r.exe_name.eq_ignore_ascii_case(last_exe))
+                        .find(|r| r.enabled && r.exe_name.trim().to_ascii_lowercase() == *last_key)
                     {
+                        let is_hdr = mode_to_preset_cmd(&rule.mode) == "hdr";
+                        apply_mode_name(&rule.mode, target_idx);
+                        apply_rule_overrides(rule.brightness, rule.bluelight, target_idx, is_hdr);
                         ActiveAppRuleStatus {
                             exe_name: rule.exe_name.clone(),
                             mode: rule.mode.clone(),
@@ -687,6 +793,22 @@ pub fn spawn_watcher_thread(exit_flag: Option<&'static std::sync::atomic::Atomic
                         .save();
                     }
                 } else {
+                    if let Some(last_exited_key) = exited_rules.last() {
+                        if let Some(rule) = config
+                            .rules
+                            .iter()
+                            .find(|r| r.enabled && r.exe_name.trim().to_ascii_lowercase() == *last_exited_key)
+                        {
+                            if rule.on_exit.eq_ignore_ascii_case("Previous") {
+                                if let Some(prev) = pre_rule_mode.take() {
+                                    apply_mode_name(&prev, target_idx);
+                                }
+                            } else if !rule.on_exit.eq_ignore_ascii_case("Keep") {
+                                apply_mode_name(&rule.on_exit, target_idx);
+                            }
+                        }
+                    }
+                    pre_rule_mode = None;
                     ActiveAppRuleStatus::clear();
                 }
             }

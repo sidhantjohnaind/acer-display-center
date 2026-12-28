@@ -20,7 +20,9 @@ rm -f "$HOME/.local/bin/amctl" "$HOME/.local/bin/amc" "$HOME/.local/bin/acer_mon
 
 # 3. Remove Desktop Launcher & Autostart
 echo "  • Removing desktop launchers & autostart..."
-rm -f "$HOME/.local/share/applications/acer-display-center.desktop" "$HOME/.local/share/applications/acer-monitor-control.desktop"
+rm -f "$HOME/.local/share/applications/acer-display-center.desktop" \
+      "$HOME/.local/share/applications/acer-display-center-tray.desktop" \
+      "$HOME/.local/share/applications/acer-monitor-control.desktop"
 rm -f "$HOME/.config/autostart/acer-display-center.desktop"
 
 

@@ -77,6 +77,19 @@ impl eframe::App for CalibrationPatternApp {
                     "blue" => {
                         painter.rect_filled(rect, Rounding::ZERO, Color32::from_rgb(0, 0, 255));
                     }
+                    "gradient" => {
+                        let n = 256;
+                        let w = rect.width() / n as f32;
+                        for i in 0..n {
+                            let v = ((i as f32 / (n - 1) as f32) * 255.0).round() as u8;
+                            let col = Color32::from_rgb(v, v, v);
+                            let slice = Rect::from_min_size(
+                                Pos2::new(rect.left() + i as f32 * w, rect.top()),
+                                Vec2::new(w + 1.0, rect.height()),
+                            );
+                            painter.rect_filled(slice, Rounding::ZERO, col);
+                        }
+                    }
                     _ => {
                         painter.rect_filled(rect, Rounding::ZERO, Color32::WHITE);
                     }
@@ -86,7 +99,12 @@ impl eframe::App for CalibrationPatternApp {
 }
 
 pub fn run_pattern_gui(name: &str) -> Result<(), String> {
-    let mode = name.to_string();
+    let mode = name.to_ascii_lowercase();
+    if !matches!(mode.as_str(), "grid" | "rgb" | "gradient" | "white" | "black" | "red" | "green" | "blue") {
+        return Err(format!(
+            "Unknown pattern '{name}'. Expected one of: red, green, blue, white, black, grid, gradient, rgb"
+        ));
+    }
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_fullscreen(true)
@@ -101,9 +119,7 @@ pub fn run_pattern_gui(name: &str) -> Result<(), String> {
     ).map_err(|e| e.to_string())
 }
 
-pub fn render_pattern(name: &str) -> String {
-    match run_pattern_gui(name) {
-        Ok(_) => "Display pattern closed.".to_string(),
-        Err(e) => format!("Error launching pattern: {e}"),
-    }
+pub fn render_pattern(name: &str) -> Result<String, String> {
+    run_pattern_gui(name)?;
+    Ok("Display pattern closed.".to_string())
 }

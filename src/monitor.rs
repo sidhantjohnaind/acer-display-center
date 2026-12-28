@@ -1,5 +1,14 @@
 
 use std::collections::BTreeSet;
+use std::sync::Mutex;
+
+static BANK_MUTEX: Mutex<()> = Mutex::new(());
+
+/// Serializes multi-step banked DDC/CI transactions across threads in this process.
+pub fn with_bank_lock<T>(f: impl FnOnce() -> T) -> T {
+    let _guard = BANK_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct AcerFeatures {
@@ -80,20 +89,50 @@ impl MonitorCapabilities {
 
 fn parse_vcp_codes(caps: &str) -> BTreeSet<u8> {
     let mut codes = BTreeSet::new();
+    let lower = caps.to_ascii_lowercase();
+    let Some(vcp_start) = lower.find("vcp(") else {
+        return codes;
+    };
 
-    if let Some(vcp_start) = caps.find("vcp(") {
-        let rest = &caps[vcp_start + 4..];
-        if let Some(end) = rest.find(')') {
-            let section = &rest[..end];
-            for token in section.split_whitespace() {
-                let token = token.trim_matches(|c: char| !c.is_ascii_hexdigit());
-                if token.is_empty() {
-                    continue;
+    let bytes = caps.as_bytes();
+    let mut i = vcp_start + 4;
+    let mut depth: usize = 1;
+    let mut token = String::new();
+
+    while i < bytes.len() && depth > 0 {
+        let b = bytes[i];
+        i += 1;
+        match b {
+            b'(' => {
+                if depth == 1 && !token.is_empty() {
+                    if let Ok(code) = u8::from_str_radix(&token, 16) {
+                        codes.insert(code);
+                    }
+                    token.clear();
                 }
-                if let Ok(code) = u8::from_str_radix(token, 16) {
-                    codes.insert(code);
+                depth += 1;
+            }
+            b')' => {
+                if depth == 1 && !token.is_empty() {
+                    if let Ok(code) = u8::from_str_radix(&token, 16) {
+                        codes.insert(code);
+                    }
+                    token.clear();
+                }
+                depth -= 1;
+            }
+            c if depth == 1 && c.is_ascii_hexdigit() => {
+                token.push(c as char);
+            }
+            _ if depth == 1 => {
+                if !token.is_empty() {
+                    if let Ok(code) = u8::from_str_radix(&token, 16) {
+                        codes.insert(code);
+                    }
+                    token.clear();
                 }
             }
+            _ => {}
         }
     }
 
@@ -167,7 +206,10 @@ mod platform {
                 continue;
             }
 
-            let status_text = fs::read_to_string(&status).ok()?;
+            let status_text = match fs::read_to_string(&status) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
             if status_text.trim() != "connected" {
                 continue;
             }
@@ -216,7 +258,11 @@ mod platform {
                 Ok(h) => h,
                 Err(e) => {
                     let err_str = e.to_string();
-                    if err_str.contains("Permission denied") || err_str.contains("EACCES") {
+                    if err_str.contains("Permission denied")
+                        || err_str.contains("EACCES")
+                        || err_str.contains("Operation not permitted")
+                        || err_str.contains("EPERM")
+                    {
                         return Err(err_str);
                     }
                     return Ok(None);
@@ -255,15 +301,33 @@ mod platform {
         }
 
         fn probe_e0(&mut self, selector: u32) -> bool {
-            self.set_vcp(0xE0, selector).is_ok() && self.get_vcp(0xE1).is_ok()
+            super::with_bank_lock(|| {
+                if self.set_vcp(0xE0, selector).is_err() {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                self.get_vcp(0xE1).is_ok()
+            })
         }
 
         fn probe_e7(&mut self, selector: u32) -> bool {
-            self.set_vcp(0xE7, selector).is_ok() && self.get_vcp(0xE8).is_ok()
+            super::with_bank_lock(|| {
+                if self.set_vcp(0xE7, selector).is_err() {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                self.get_vcp(0xE8).is_ok()
+            })
         }
 
         fn probe_e9(&mut self, selector: u32) -> bool {
-            self.set_vcp(0xE9, selector).is_ok() && self.get_vcp(0xEA).is_ok()
+            super::with_bank_lock(|| {
+                if self.set_vcp(0xE9, selector).is_err() {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                self.get_vcp(0xEA).is_ok()
+            })
         }
 
         pub fn update_capabilities(&mut self) -> Result<(), String> {
@@ -342,7 +406,11 @@ mod platform {
                     Ok(Some(mon)) => monitors.push(mon),
                     Ok(None) => {}
                     Err(e) => {
-                        if e.contains("Permission denied") || e.contains("EACCES") {
+                        if e.contains("Permission denied")
+                            || e.contains("EACCES")
+                            || e.contains("Operation not permitted")
+                            || e.contains("EPERM")
+                        {
                             perm_error = true;
                         }
                     }
@@ -372,15 +440,16 @@ mod platform {
         }
 
         pub fn print_list_json(&self) {
-            let items: Vec<String> = self.monitors
+            let items: Vec<serde_json::Value> = self
+                .monitors
                 .iter()
                 .enumerate()
-                .map(|(i, m)| {
-                    let desc_escaped = m.description.replace('"', "\\\"");
-                    format!("  {{\"index\": {i}, \"description\": \"{desc_escaped}\"}}")
-                })
+                .map(|(i, m)| serde_json::json!({ "index": i, "description": m.description }))
                 .collect();
-            println!("[\n{}\n]", items.join(",\n"));
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_string())
+            );
         }
 
         pub fn pick_mut(&mut self, idx: Option<usize>) -> Result<&mut Monitor, String> {
@@ -459,7 +528,7 @@ mod platform {
 
     impl Monitor {
         pub fn set_vcp(&mut self, code: u8, value: u32) -> Result<(), String> {
-            let _guard = DDC_MUTEX.lock().map_err(|e| format!("DDC lock error: {e}"))?;
+            let _guard = DDC_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
             unsafe {
                 if SetVCPFeature(self.hphysical, code, value) == 0 {
                     Err(format!("SetVCPFeature(0x{code:02X}, {value}) failed: {}", last_error()))
@@ -472,7 +541,7 @@ mod platform {
         }
 
         pub fn get_vcp(&mut self, code: u8) -> Result<(u32, u32), String> {
-            let _guard = DDC_MUTEX.lock().map_err(|e| format!("DDC lock error: {e}"))?;
+            let _guard = DDC_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
             unsafe {
                 let mut vct = 0u32;
                 let mut current = 0u32;
@@ -486,22 +555,37 @@ mod platform {
         }
 
         pub fn probe_e0(&mut self, selector: u32) -> bool {
-            self.set_vcp(0xE0, selector).is_ok() &&
-            self.get_vcp(0xE1).is_ok()
+            super::with_bank_lock(|| {
+                if self.set_vcp(0xE0, selector).is_err() {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+                self.get_vcp(0xE1).is_ok()
+            })
         }
 
         pub fn probe_e7(&mut self, selector: u32) -> bool {
-            self.set_vcp(0xE7, selector).is_ok() &&
-            self.get_vcp(0xE8).is_ok()
+            super::with_bank_lock(|| {
+                if self.set_vcp(0xE7, selector).is_err() {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+                self.get_vcp(0xE8).is_ok()
+            })
         }
 
         pub fn probe_e9(&mut self, selector: u32) -> bool {
-            self.set_vcp(0xE9, selector).is_ok() &&
-            self.get_vcp(0xEA).is_ok()
+            super::with_bank_lock(|| {
+                if self.set_vcp(0xE9, selector).is_err() {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+                self.get_vcp(0xEA).is_ok()
+            })
         }
 
         pub fn capabilities_string(&mut self) -> Result<String, String> {
-            let _guard = DDC_MUTEX.lock().map_err(|e| format!("DDC lock error: {e}"))?;
+            let _guard = DDC_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
             unsafe {
                 let mut len = 0u32;
                 if GetCapabilitiesStringLength(self.hphysical, &mut len) == 0 {
@@ -510,8 +594,9 @@ mod platform {
                 if len == 0 {
                     return Ok(String::new());
                 }
-                let mut buf = vec![0i8; len as usize + 1];
-                if CapabilitiesRequestAndCapabilitiesReply(self.hphysical, buf.as_mut_ptr(), len + 1) == 0 {
+                // GetCapabilitiesStringLength already includes the null terminator
+                let mut buf = vec![0i8; len as usize];
+                if CapabilitiesRequestAndCapabilitiesReply(self.hphysical, buf.as_mut_ptr(), len) == 0 {
                     return Err(format!("CapabilitiesRequestAndCapabilitiesReply failed: {}", last_error()));
                 }
                 let bytes: Vec<u8> = buf.into_iter().take_while(|&c| c != 0).map(|c| c as u8).collect();
@@ -520,7 +605,7 @@ mod platform {
         }
 
         pub fn update_capabilities(&mut self) -> Result<(), String> {
-            let caps = self.capabilities_string()?;
+            let caps = self.capabilities_string().unwrap_or_default();
             self.capabilities.raw_capabilities = caps.clone();
             self.capabilities.vcp_codes = parse_vcp_codes(&caps);
 
@@ -656,13 +741,15 @@ mod platform {
                 dd.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
 
                 if EnumDisplayDevicesW(mi.szDevice.as_ptr(), 0, &mut dd, 1) != 0 {
-                    let id = String::from_utf16_lossy(&dd.DeviceID)
-                        .trim_matches('\0')
-                        .to_string();
+                    let id = wide_to_string(&dd.DeviceID);
                     let parts: Vec<&str> = id.split('#').collect();
-                    if parts.len() >= 3 {
+                    if parts.len() >= 3 && parts[0].eq_ignore_ascii_case("MONITOR") {
                         let hw_id = parts[1];
                         let instance_id = parts[2];
+                        let safe_seg = |s: &str| !s.is_empty() && !s.contains('\\') && !s.contains("..");
+                        if !safe_seg(hw_id) || !safe_seg(instance_id) {
+                            return fallback.to_string();
+                        }
                         let subkey = format!(
                             "SYSTEM\\CurrentControlSet\\Enum\\DISPLAY\\{}\\{}\\Device Parameters",
                             hw_id, instance_id
@@ -684,7 +771,8 @@ mod platform {
                             );
                             RegCloseKey(hkey);
 
-                            if res == 0 && size >= 128 {
+                            // REG_BINARY == 3
+                            if res == 0 && val_type == 3 && size >= 128 {
                                 data.truncate(size as usize);
                                 if let Some(model) = parse_edid_model(&data) {
                                     if hw_id.starts_with("ACR") && !model.to_lowercase().starts_with("acer") {
@@ -711,8 +799,11 @@ mod platform {
                 }
             }
 
-            let mut monitors = Vec::new();
-            let mut handle_groups = Vec::new();
+            // Construct MonitorSet early so Drop releases already-acquired handles on partial failure.
+            let mut set = Self {
+                monitors: Vec::new(),
+                handle_groups: Vec::new(),
+            };
 
             for hmonitor in hmonitors {
                 unsafe {
@@ -737,17 +828,17 @@ mod platform {
                         if usable {
                             let generic_desc = wide_to_string(&p.szPhysicalMonitorDescription);
                             mon.description = get_real_monitor_name(hmonitor, &generic_desc);
-                            monitors.push(mon);
+                            set.monitors.push(mon);
                         }
                     }
-                    handle_groups.push(phys);
+                    set.handle_groups.push(phys);
                 }
             }
 
-            if monitors.is_empty() {
+            if set.monitors.is_empty() {
                 Err("No DDC/CI monitors found".to_string())
             } else {
-                Ok(Self { monitors, handle_groups })
+                Ok(set)
             }
         }
 
@@ -762,15 +853,16 @@ mod platform {
         }
 
         pub fn print_list_json(&self) {
-            let items: Vec<String> = self.monitors
+            let items: Vec<serde_json::Value> = self
+                .monitors
                 .iter()
                 .enumerate()
-                .map(|(i, m)| {
-                    let desc_escaped = m.description.replace('"', "\\\"");
-                    format!("  {{\"index\": {i}, \"description\": \"{desc_escaped}\"}}")
-                })
+                .map(|(i, m)| serde_json::json!({ "index": i, "description": m.description }))
                 .collect();
-            println!("[\n{}\n]", items.join(",\n"));
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_string())
+            );
         }
 
         pub fn pick_mut(&mut self, idx: Option<usize>) -> Result<&mut Monitor, String> {
@@ -812,7 +904,7 @@ mod platform {
 
     impl Drop for MonitorSet {
         fn drop(&mut self) {
-            let _guard = DDC_MUTEX.lock();
+            let _guard = DDC_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
             unsafe {
                 for mut group in self.handle_groups.drain(..) {
                     if !group.is_empty() {
@@ -854,29 +946,65 @@ mod platform {
             .unwrap_or(false)
     }
 
+    fn m1ddc_feature(code: u8) -> Option<&'static str> {
+        match code {
+            0x10 => Some("luminance"),
+            0x12 => Some("contrast"),
+            0x62 => Some("volume"),
+            0x8D => Some("mute"),
+            0x60 => Some("input"),
+            0x16 => Some("red"),
+            0x18 => Some("green"),
+            0x1A => Some("blue"),
+            0xD6 => Some("standby"),
+            _ => None,
+        }
+    }
+
+    fn ddcctl_flag(code: u8) -> Option<&'static str> {
+        match code {
+            0x10 => Some("-b"),
+            0x12 => Some("-c"),
+            0x62 => Some("-v"),
+            0x8D => Some("-m"),
+            0x60 => Some("-i"),
+            0x16 => Some("-rg"),
+            0x18 => Some("-gg"),
+            0x1A => Some("-bg"),
+            0xD6 => Some("-p"),
+            _ => None,
+        }
+    }
+
     impl Monitor {
         pub fn set_vcp(&mut self, code: u8, value: u32) -> Result<(), String> {
             match self.backend {
                 MacBackend::M1ddc => {
+                    let feat = m1ddc_feature(code).ok_or_else(|| {
+                        format!("VCP 0x{code:02X} is not supported by m1ddc on macOS")
+                    })?;
                     let out = Command::new("m1ddc")
-                        .args(["display", &(self.display_idx + 1).to_string(), "set", &format!("0x{code:02X}"), &value.to_string()])
+                        .args(["display", &self.display_idx.to_string(), "set", feat, &value.to_string()])
                         .output()
                         .map_err(|e| format!("Failed to run m1ddc: {e}"))?;
                     if out.status.success() {
                         Ok(())
                     } else {
-                        Err(format!("m1ddc set 0x{code:02X} failed: {}", String::from_utf8_lossy(&out.stderr).trim()))
+                        Err(format!("m1ddc set {feat} failed: {}", String::from_utf8_lossy(&out.stderr).trim()))
                     }
                 }
                 MacBackend::Ddcctl => {
+                    let flag = ddcctl_flag(code).ok_or_else(|| {
+                        format!("VCP 0x{code:02X} is not supported by ddcctl on macOS")
+                    })?;
                     let out = Command::new("ddcctl")
-                        .args(["-d", &(self.display_idx + 1).to_string(), "-W", &format!("0x{code:02X}"), &value.to_string()])
+                        .args(["-d", &self.display_idx.to_string(), flag, &value.to_string()])
                         .output()
                         .map_err(|e| format!("Failed to run ddcctl: {e}"))?;
                     if out.status.success() {
                         Ok(())
                     } else {
-                        Err(format!("ddcctl set 0x{code:02X} failed: {}", String::from_utf8_lossy(&out.stderr).trim()))
+                        Err(format!("ddcctl {flag} failed: {}", String::from_utf8_lossy(&out.stderr).trim()))
                     }
                 }
             }
@@ -885,12 +1013,15 @@ mod platform {
         pub fn get_vcp(&mut self, code: u8) -> Result<(u32, u32), String> {
             match self.backend {
                 MacBackend::M1ddc => {
+                    let feat = m1ddc_feature(code).ok_or_else(|| {
+                        format!("VCP 0x{code:02X} is not supported by m1ddc on macOS")
+                    })?;
                     let out = Command::new("m1ddc")
-                        .args(["display", &(self.display_idx + 1).to_string(), "get", &format!("0x{code:02X}")])
+                        .args(["display", &self.display_idx.to_string(), "get", feat])
                         .output()
                         .map_err(|e| format!("Failed to run m1ddc: {e}"))?;
                     if !out.status.success() {
-                        return Err(format!("m1ddc get 0x{code:02X} failed"));
+                        return Err(format!("m1ddc get {feat} failed"));
                     }
                     let txt = String::from_utf8_lossy(&out.stdout);
                     let cur = txt
@@ -901,21 +1032,32 @@ mod platform {
                     Ok((cur, 100))
                 }
                 MacBackend::Ddcctl => {
+                    let flag = ddcctl_flag(code).ok_or_else(|| {
+                        format!("VCP 0x{code:02X} is not supported by ddcctl on macOS")
+                    })?;
                     let out = Command::new("ddcctl")
-                        .args(["-d", &(self.display_idx + 1).to_string(), "-R", &format!("0x{code:02X}")])
+                        .args(["-d", &self.display_idx.to_string(), flag, "?"])
                         .output()
                         .map_err(|e| format!("Failed to run ddcctl: {e}"))?;
                     if !out.status.success() {
-                        return Err(format!("ddcctl get 0x{code:02X} failed"));
+                        return Err(format!("ddcctl get {flag} failed"));
                     }
                     let txt = String::from_utf8_lossy(&out.stdout);
-                    let cur = txt
-                        .split(|c: char| !c.is_ascii_digit())
-                        .filter(|s| !s.is_empty())
-                        .filter_map(|s| s.parse::<u32>().ok())
-                        .last()
-                        .ok_or_else(|| format!("Unexpected ddcctl output: {}", txt.trim()))?;
-                    Ok((cur, 100))
+                    // ddcctl typically prints "current: X, max: Y"
+                    let mut cur = None;
+                    let mut max = 100u32;
+                    for line in txt.lines() {
+                        if let Some(rest) = line.split("current:").nth(1) {
+                            cur = rest.split(|c: char| !c.is_ascii_digit()).find(|s| !s.is_empty()).and_then(|s| s.parse::<u32>().ok());
+                        }
+                        if let Some(rest) = line.split("max:").nth(1) {
+                            if let Some(m) = rest.split(|c: char| !c.is_ascii_digit()).find(|s| !s.is_empty()).and_then(|s| s.parse::<u32>().ok()) {
+                                max = m;
+                            }
+                        }
+                    }
+                    let cur = cur.ok_or_else(|| format!("Unexpected ddcctl output: {}", txt.trim()))?;
+                    Ok((cur, max))
                 }
             }
         }
@@ -927,7 +1069,13 @@ mod platform {
                 0xE9 => 0xEA,
                 _ => return false,
             };
-            self.set_vcp(bank, selector).is_ok() && self.get_vcp(data).is_ok()
+            super::with_bank_lock(|| {
+                if self.set_vcp(bank, selector).is_err() {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                self.get_vcp(data).is_ok()
+            })
         }
 
         pub fn update_capabilities(&mut self) -> Result<(), String> {
@@ -946,9 +1094,9 @@ mod platform {
             let has_e0_keylock = self.supports_banked(0xE0, 0x00);
             let has_e0_powerkey = self.supports_banked(0xE0, 0x01);
             let has_e0_indicator = self.supports_banked(0xE0, 0x02);
-            let has_e0_refresh = self.supports_banked(0xE0, 0x03);
+            let has_e0_refresh = self.supports_banked(0xE0, 0x05);
             let has_e0_od = self.supports_banked(0xE0, 0x04);
-            let has_e0_aim = self.supports_banked(0xE0, 0x05);
+            let has_e0_aim = self.supports_banked(0xE0, 0x06);
             let has_e7_bluelight = self.supports_banked(0xE7, 0x00);
             let has_e7_gamma = self.supports_banked(0xE7, 0x01);
             let has_e7_colortemp = self.supports_banked(0xE7, 0x02);
@@ -990,31 +1138,42 @@ mod platform {
             if backend == MacBackend::M1ddc {
                 if let Ok(out) = Command::new("m1ddc").args(["display", "list"]).output() {
                     let txt = String::from_utf8_lossy(&out.stdout);
-                    for (idx, line) in txt.lines().enumerate() {
-                        let name = line.trim();
-                        if name.is_empty() {
+                    for (fallback_idx, line) in txt.lines().enumerate() {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
                             continue;
                         }
+                        // Expected format: "[1] Dell U2723QE (UUID)" or "1 - Name"
+                        let explicit_id = trimmed
+                            .trim_start_matches('[')
+                            .split(|c: char| !c.is_ascii_digit())
+                            .next()
+                            .and_then(|s| s.parse::<usize>().ok());
+                        let Some(display_idx) = explicit_id.or(Some(fallback_idx + 1)) else {
+                            continue;
+                        };
                         let mut mon = Monitor {
-                            description: name.to_string(),
+                            description: trimmed.to_string(),
                             capabilities: MonitorCapabilities::default(),
-                            display_idx: idx,
+                            display_idx,
                             backend,
                         };
-                        if mon.get_vcp(0x10).is_ok() || mon.get_vcp(0xDF).is_ok() {
+                        if mon.get_vcp(0x10).is_ok() {
                             monitors.push(mon);
                         }
                     }
                 }
             } else {
-                let mut mon = Monitor {
-                    description: "External Display".to_string(),
-                    capabilities: MonitorCapabilities::default(),
-                    display_idx: 0,
-                    backend,
-                };
-                if mon.get_vcp(0x10).is_ok() || mon.get_vcp(0xDF).is_ok() {
-                    monitors.push(mon);
+                for display_idx in 1..=8 {
+                    let mut mon = Monitor {
+                        description: format!("External Display {display_idx}"),
+                        capabilities: MonitorCapabilities::default(),
+                        display_idx,
+                        backend,
+                    };
+                    if mon.get_vcp(0x10).is_ok() {
+                        monitors.push(mon);
+                    }
                 }
             }
 
@@ -1091,4 +1250,22 @@ pub use platform::{Monitor, MonitorSet};
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 compile_error!("This project currently supports only Linux, macOS, and Windows");
+
+#[cfg(test)]
+mod tests {
+    use super::parse_vcp_codes;
+
+    #[test]
+    fn parse_vcp_codes_handles_nested_parens_and_case() {
+        let caps = "(prot(monitor)type(lcd)VCP(02 04 10 14(01 05 06 08 0B) 60(0F 11) D6(01 05) E2))";
+        let codes = parse_vcp_codes(caps);
+        for expected in [0x02u8, 0x04, 0x10, 0x14, 0x60, 0xD6, 0xE2] {
+            assert!(codes.contains(&expected), "missing 0x{expected:02X}");
+        }
+        // Nested option values must not be added as VCP codes
+        for bogus in [0x01u8, 0x05, 0x06, 0x08, 0x0B, 0x0F, 0x11] {
+            assert!(!codes.contains(&bogus), "unexpected nested value 0x{bogus:02X}");
+        }
+    }
+}
 

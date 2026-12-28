@@ -17,12 +17,12 @@ mod win32_tray {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
         DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
-        GetMessageW, LoadIconW, LoadImageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-        SetForegroundWindow, TrackPopupMenuEx, TranslateMessage, HICON, HMENU, ICONINFO,
-        IDI_APPLICATION, IMAGE_ICON, LR_LOADFROMFILE, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
-        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE,
-        WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MBUTTONUP,
-        WM_RBUTTONUP, WNDCLASSW,
+        GetMessageW, LoadIconW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW,
+        RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenuEx, TranslateMessage,
+        UnregisterClassW, HICON, HMENU, ICONINFO, IDI_APPLICATION, IMAGE_ICON, LR_LOADFROMFILE,
+        MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK,
+        WM_LBUTTONUP, WM_MBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL,
@@ -61,8 +61,6 @@ mod win32_tray {
                         .join("acer_monitor_cli")
                         .join("app.ico")
                 }),
-                Some(std::path::PathBuf::from("tray.ico")),
-                Some(std::path::PathBuf::from("app.ico")),
             ];
             for cand in candidates.into_iter().flatten() {
                 if cand.exists() {
@@ -82,8 +80,8 @@ mod win32_tray {
             }
         }
 
-        // 2. Embedded high-contrast tray icon fallback
-        let temp_ico = std::env::temp_dir().join("acer_tray_embedded.ico");
+        // 2. Embedded high-contrast tray icon fallback (per-PID temp file, removed after load)
+        let temp_ico = std::env::temp_dir().join(format!("acer_tray_embedded_{}.ico", std::process::id()));
         const EMBEDDED_TRAY_ICO: &[u8] = include_bytes!("../tray.ico");
         if std::fs::write(&temp_ico, EMBEDDED_TRAY_ICO).is_ok() {
             let cand_wide = to_wide(&temp_ico.to_string_lossy());
@@ -95,6 +93,7 @@ mod win32_tray {
                 cy,
                 LR_LOADFROMFILE,
             );
+            let _ = std::fs::remove_file(&temp_ico);
             if h_ico != 0 as _ {
                 return h_ico as HICON;
             }
@@ -169,7 +168,12 @@ mod win32_tray {
         if now_ms.saturating_sub(last) < 1200 {
             return;
         }
-        LAST_GUI_SPAWN.store(now_ms, Ordering::SeqCst);
+        if LAST_GUI_SPAWN
+            .compare_exchange(last, now_ms, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
 
         std::thread::spawn(|| {
             unsafe {
@@ -224,13 +228,19 @@ mod win32_tray {
     }
 
     pub static HOTKEYS_ENABLED: AtomicBool = AtomicBool::new(true);
+    static IDLE_DIMMER_RUNNING: AtomicBool = AtomicBool::new(false);
+    static REGISTERED_BINDINGS: std::sync::Mutex<Vec<(i32, crate::hotkeys::HotkeyBinding)>> =
+        std::sync::Mutex::new(Vec::new());
 
     pub fn set_hotkeys_enabled(enabled: bool) {
         HOTKEYS_ENABLED.store(enabled, Ordering::SeqCst);
+        let mut cfg = crate::hotkeys::HotkeyConfig::load();
+        cfg.enabled = enabled;
+        let _ = cfg.save();
     }
 
     pub fn are_hotkeys_enabled() -> bool {
-        HOTKEYS_ENABLED.load(Ordering::SeqCst)
+        crate::hotkeys::HotkeyConfig::load().enabled
     }
 
     #[derive(Debug, Clone)]
@@ -305,7 +315,7 @@ mod win32_tray {
                         _ => "AUTO",
                     }.to_string();
                 }
-                if let Ok((od, _)) = crate::acer::get_overdrive(mon).or_else(|_| mon.get_vcp(0x92)) {
+                if let Ok((od, _)) = crate::acer::get_overdrive(mon) {
                     st.overdrive = match od {
                         0 => "Off",
                         1 => "Normal",
@@ -332,8 +342,10 @@ mod win32_tray {
                 if let Ok((gm, _)) = crate::acer::get_gamma(mon) {
                     st.gamma = match gm {
                         0 => "1.8",
-                        1 => "2.2",
-                        2 => "2.4",
+                        1 => "2.0",
+                        2 => "2.2",
+                        3 => "2.4",
+                        4 => "2.6",
                         _ => "2.2",
                     }.to_string();
                 }
@@ -573,6 +585,8 @@ mod win32_tray {
             hwnd,
             std::ptr::null(),
         );
+        // Win32 KB Q135788: ensure tray popup menu dismisses cleanly on outside clicks
+        PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(hmenu);
 
         fn show_info_box(title: &str, msg: &str) {
@@ -580,20 +594,27 @@ mod win32_tray {
             let msg = msg.to_string();
             std::thread::spawn(move || {
                 if let Ok(exe) = std::env::current_exe() {
+                    let tmp_path = std::env::temp_dir().join(format!(
+                        "acer_report_{}_{}.txt",
+                        std::process::id(),
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_nanos()
+                    ));
+                    let use_file = std::fs::write(&tmp_path, &msg).is_ok();
+                    let mut c = std::process::Command::new(exe);
+                    if use_file {
+                        c.args(["report", &title, "--file"]).arg(&tmp_path);
+                    } else {
+                        c.args(["report", &title, &msg]);
+                    }
                     #[cfg(windows)]
                     {
                         use std::os::windows::process::CommandExt;
-                        let _ = std::process::Command::new(exe)
-                            .args(["report", &title, &msg])
-                            .creation_flags(0x08000000 /* CREATE_NO_WINDOW */)
-                            .spawn();
+                        c.creation_flags(0x08000000 /* CREATE_NO_WINDOW */);
                     }
-                    #[cfg(not(windows))]
-                    {
-                        let _ = std::process::Command::new(exe)
-                            .args(["report", &title, &msg])
-                            .spawn();
-                    }
+                    let _ = c.spawn();
                 }
             });
         }
@@ -634,7 +655,7 @@ mod win32_tray {
             }
             105 => {
                 let cur = HOTKEYS_ENABLED.load(Ordering::SeqCst);
-                HOTKEYS_ENABLED.store(!cur, Ordering::SeqCst);
+                set_hotkeys_enabled(!cur);
             }
             106 => spawn_gui(),
 
@@ -780,7 +801,24 @@ mod win32_tray {
             910 => run_cli(&["indicator", "on"]),
             911 => run_cli(&["indicator", "off"]),
             912 => run_cli(&["solar"]),
-            913 => run_cli(&["idle-dimmer", "--idle-secs", "300", "--dim-to", "10"]),
+            913 => {
+                if IDLE_DIMMER_RUNNING.swap(true, Ordering::SeqCst) {
+                    show_info_box("Idle Dimmer", "Smart Idle Dimmer is already running.");
+                } else {
+                    std::thread::spawn(|| {
+                        if let Err(e) = crate::cli::dispatch_command(vec![
+                            "idle-dimmer".into(),
+                            "--idle-secs".into(),
+                            "300".into(),
+                            "--dim-to".into(),
+                            "10".into(),
+                        ]) {
+                            show_info_box("Idle Dimmer Error", &e);
+                        }
+                        IDLE_DIMMER_RUNNING.store(false, Ordering::SeqCst);
+                    });
+                }
+            }
 
 
             999 => {
@@ -807,6 +845,10 @@ mod win32_tray {
         nid.szTip[..len].copy_from_slice(&tip_wide[..len]);
 
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        // Shell copies the icon internally; release our handle to avoid leaking HICON on Explorer restart
+        if hicon != 0 as _ {
+            DestroyIcon(hicon);
+        }
     }
 
     unsafe extern "system" fn window_proc(
@@ -841,10 +883,12 @@ mod win32_tray {
                 if !HOTKEYS_ENABLED.load(Ordering::SeqCst) {
                     return 0;
                 }
-                let id = wparam as usize;
-                let config = crate::hotkeys::HotkeyConfig::load();
-                if id >= 1 && id <= config.bindings.len() {
-                    let binding = config.bindings[id - 1].clone();
+                let id = wparam as i32;
+                let maybe_binding = REGISTERED_BINDINGS
+                    .lock()
+                    .ok()
+                    .and_then(|list| list.iter().find(|(rid, _)| *rid == id).map(|(_, b)| b.clone()));
+                if let Some(binding) = maybe_binding {
                     std::thread::spawn(move || {
                         if binding.command.first().map(|s| s.as_str()) == Some("gui") {
                             spawn_gui();
@@ -922,6 +966,11 @@ mod win32_tray {
             );
 
             if hwnd == 0 as _ {
+                if hicon != 0 as _ {
+                    DestroyIcon(hicon);
+                }
+                UnregisterClassW(class_name.as_ptr(), hinstance);
+                windows_sys::Win32::System::Com::CoUninitialize();
                 return Err(format!("Failed to create tray window: {}", windows_sys::Win32::Foundation::GetLastError()));
             }
 
@@ -946,12 +995,28 @@ mod win32_tray {
             println!("● Global Hotkeys active (Loaded from hotkeys.json):");
 
             let config = crate::hotkeys::HotkeyConfig::load();
+            HOTKEYS_ENABLED.store(config.enabled, Ordering::SeqCst);
+            let mut registered = Vec::new();
             for (idx, binding) in config.bindings.iter().enumerate() {
                 let id = (idx + 1) as i32;
                 let mods = binding.win32_modifiers();
-                let vk = binding.win32_vk();
-                let _ = RegisterHotKey(hwnd, id, mods, vk);
-                println!("   [{}] {:<22} -> {}", binding.to_display_string(), binding.name, binding.description);
+                let Some(vk) = binding.win32_vk() else {
+                    eprintln!("   [!] Skipping unsupported hotkey key '{}'", binding.key);
+                    continue;
+                };
+                if RegisterHotKey(hwnd, id, mods, vk) != 0 {
+                    registered.push((id, binding.clone()));
+                    println!("   [{}] {:<22} -> {}", binding.to_display_string(), binding.name, binding.description);
+                } else {
+                    eprintln!(
+                        "   [!] Failed to register hotkey [{}] ({})",
+                        binding.to_display_string(),
+                        binding.name
+                    );
+                }
+            }
+            if let Ok(mut guard) = REGISTERED_BINDINGS.lock() {
+                *guard = registered;
             }
 
             println!("● Hardware state initialized (Background polling disabled by default for 0.00% CPU usage).");
@@ -987,11 +1052,18 @@ mod win32_tray {
                 DispatchMessageW(&msg);
             }
 
-            for i in 1..=32 {
-                UnregisterHotKey(hwnd, i);
+            if let Ok(guard) = REGISTERED_BINDINGS.lock() {
+                for (id, _) in guard.iter() {
+                    UnregisterHotKey(hwnd, *id);
+                }
             }
             Shell_NotifyIconW(NIM_DELETE, &nid);
             DestroyWindow(hwnd);
+            if hicon != 0 as _ {
+                DestroyIcon(hicon);
+            }
+            UnregisterClassW(class_name.as_ptr(), hinstance);
+            windows_sys::Win32::System::Com::CoUninitialize();
 
             Ok(())
         }
@@ -1006,31 +1078,65 @@ mod linux_tray {
     use std::sync::atomic::{AtomicBool, Ordering};
     use ksni::{Tray, MenuItem, menu::*, blocking::TrayMethods};
 
+    static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+    static IDLE_DIMMER_RUNNING: AtomicBool = AtomicBool::new(false);
+
+    fn notify_msg(title: &str, body: &str) {
+        let _ = std::process::Command::new("notify-send")
+            .args(["-t", "3000", "-i", "display", title, body])
+            .status();
+    }
+
+    fn show_report(title: &str, msg: &str) {
+        let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("amctl"));
+        let tmp_path = std::env::temp_dir().join(format!(
+            "acer_report_{}_{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut c = std::process::Command::new(exe);
+        if std::fs::write(&tmp_path, msg).is_ok() {
+            c.args(["report", title, "--file"]).arg(&tmp_path);
+        } else {
+            c.args(["report", title, msg]);
+        }
+        if let Ok(mut child) = c.spawn() {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+    }
+
     pub fn spawn_gui() {
-        // If window is already open, simply activate and raise it
-        if let Ok(output) = std::process::Command::new("xdotool")
-            .args(&["search", "--name", "Acer Display Center"])
-            .output()
-        {
-            if output.status.success() {
-                let win_ids = String::from_utf8_lossy(&output.stdout);
-                let first_id = win_ids.lines().map(|s| s.trim()).find(|s| !s.is_empty());
-                if let Some(id) = first_id {
-                    let _ = std::process::Command::new("xdotool")
-                        .args(&["windowactivate", "--sync", id])
-                        .status();
-                    let _ = std::process::Command::new("xdotool")
-                        .args(&["windowraise", id])
-                        .status();
-                    return;
+        // Run off the ksni D-Bus thread and reap child to prevent <defunct> zombies
+        std::thread::spawn(|| {
+            if let Ok(output) = std::process::Command::new("xdotool")
+                .args(&["search", "--name", "Acer Display Center"])
+                .output()
+            {
+                if output.status.success() {
+                    let win_ids = String::from_utf8_lossy(&output.stdout);
+                    let first_id = win_ids.lines().map(|s| s.trim()).find(|s| !s.is_empty());
+                    if let Some(id) = first_id {
+                        let _ = std::process::Command::new("xdotool")
+                            .args(&["windowactivate", "--sync", id])
+                            .status();
+                        let _ = std::process::Command::new("xdotool")
+                            .args(&["windowraise", id])
+                            .status();
+                        return;
+                    }
                 }
             }
-        }
 
-        let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("amctl"));
-        let _ = std::process::Command::new(exe)
-            .arg("gui")
-            .spawn();
+            let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("amctl"));
+            if let Ok(mut child) = std::process::Command::new(exe).arg("gui").spawn() {
+                let _ = child.wait();
+            }
+        });
     }
 
     pub fn are_hotkeys_enabled() -> bool {
@@ -1045,7 +1151,100 @@ mod linux_tray {
 
     fn cmd(args: &[&str]) {
         let vec: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        let _ = crate::cli::dispatch_command(vec);
+        std::thread::spawn(move || {
+            if let Err(e) = crate::cli::dispatch_command(vec) {
+                notify_msg("Acer Display Center Error", &e);
+            }
+        });
+    }
+
+    fn cmd_report(args: &[&str], title: &'static str) {
+        let vec: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        std::thread::spawn(move || match crate::cli::dispatch_command(vec) {
+            Ok(out) if !out.is_empty() => show_report(title, &out),
+            Ok(_) => {}
+            Err(e) => notify_msg("Acer Display Center Error", &e),
+        });
+    }
+
+    fn confirm_reset() {
+        std::thread::spawn(|| {
+            let prompt = "Are you sure you want to restore the monitor to factory default settings?";
+            let confirmed = std::process::Command::new("zenity")
+                .args(["--question", "--title=Factory Reset Monitor", &format!("--text={prompt}")])
+                .status()
+                .map(|s| s.success())
+                .or_else(|_| {
+                    std::process::Command::new("kdialog")
+                        .args(["--yesno", prompt, "--title", "Factory Reset Monitor"])
+                        .status()
+                        .map(|s| s.success())
+                })
+                .unwrap_or(false);
+            if confirmed {
+                if let Err(e) = crate::cli::dispatch_command(vec!["reset".into()]) {
+                    notify_msg("Factory Reset Failed", &e);
+                }
+            }
+        });
+    }
+
+    fn start_idle_dimmer() {
+        if IDLE_DIMMER_RUNNING.swap(true, Ordering::SeqCst) {
+            notify_msg("Smart Idle Dimmer", "Idle dimmer is already running.");
+            return;
+        }
+        std::thread::spawn(|| {
+            if let Err(e) = crate::cli::dispatch_command(vec![
+                "idle-dimmer".into(),
+                "--idle-secs".into(),
+                "300".into(),
+                "--dim-to".into(),
+                "10".into(),
+            ]) {
+                notify_msg("Idle Dimmer Error", &e);
+            }
+            IDLE_DIMMER_RUNNING.store(false, Ordering::SeqCst);
+        });
+    }
+
+    fn lock_file_path() -> std::path::PathBuf {
+        if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
+            let p = std::path::PathBuf::from(&runtime);
+            if !runtime.is_empty() && p.is_absolute() && p.is_dir() {
+                return p.join("acer_display_center_tray.lock");
+            }
+        }
+        std::env::temp_dir().join(format!(
+            "acer_display_center_tray_{}.lock",
+            std::env::var("USER").unwrap_or_else(|_| "user".into())
+        ))
+    }
+
+    fn try_acquire_lock() -> Option<std::path::PathBuf> {
+        use std::io::Write;
+        let path = lock_file_path();
+        for _ in 0..2 {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => {
+                    let _ = write!(f, "{}", std::process::id());
+                    return Some(path);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let alive = std::fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                        .map(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists())
+                        .unwrap_or(false);
+                    if alive {
+                        return None;
+                    }
+                    let _ = std::fs::remove_file(&path);
+                }
+                Err(_) => return None,
+            }
+        }
+        None
     }
 
     struct AcerTray;
@@ -1078,7 +1277,7 @@ mod linux_tray {
                 }.into(),
                 StandardItem {
                     label: "🔄 Refresh Monitor State Now".into(),
-                    activate: Box::new(|_| cmd(&["info"])),
+                    activate: Box::new(|_| cmd_report(&["info"], "Monitor Hardware Info")),
                     ..Default::default()
                 }.into(),
                 MenuItem::Separator,
@@ -1135,13 +1334,13 @@ mod linux_tray {
                 SubMenu {
                     label: "🎯 Gaming & Esports".into(),
                     submenu: vec![
-                        StandardItem { label: hk.menu_item("🎯 AimPoint: Cycle Next", &["aim", "1"]), activate: Box::new(|_| cmd(&["aim", "1"])), ..Default::default() }.into(),
+                        StandardItem { label: hk.menu_item("🎯 AimPoint: Cycle Next", &["aim", "next"]), activate: Box::new(|_| cmd(&["aim", "next"])), ..Default::default() }.into(),
                         StandardItem { label: "🎯 AimPoint: Off".into(), activate: Box::new(|_| cmd(&["aim", "0"])), ..Default::default() }.into(),
                         StandardItem { label: "🔴 AimPoint: Red Dot".into(), activate: Box::new(|_| cmd(&["aim", "1"])), ..Default::default() }.into(),
                         StandardItem { label: "✚ AimPoint: Cross".into(), activate: Box::new(|_| cmd(&["aim", "2"])), ..Default::default() }.into(),
                         StandardItem { label: "▲ AimPoint: Triangle".into(), activate: Box::new(|_| cmd(&["aim", "3"])), ..Default::default() }.into(),
                         MenuItem::Separator,
-                        StandardItem { label: hk.menu_item("📊 Toggle Refresh Rate / FPS HUD", &["refreshnum", "on"]), activate: Box::new(|_| cmd(&["refreshnum", "on"])), ..Default::default() }.into(),
+                        StandardItem { label: hk.menu_item("📊 Toggle Refresh Rate / FPS HUD", &["refreshnum", "toggle"]), activate: Box::new(|_| cmd(&["refreshnum", "toggle"])), ..Default::default() }.into(),
                         MenuItem::Separator,
                         StandardItem { label: "⚡ OverDrive: Extreme".into(), activate: Box::new(|_| cmd(&["od", "2"])), ..Default::default() }.into(),
                         StandardItem { label: "⚡ OverDrive: Normal".into(), activate: Box::new(|_| cmd(&["od", "1"])), ..Default::default() }.into(),
@@ -1223,7 +1422,6 @@ mod linux_tray {
                         StandardItem { label: hk.menu_item("🔌 DisplayPort (DP)", &["input", "dp"]), activate: Box::new(|_| cmd(&["input", "dp"])), ..Default::default() }.into(),
                         StandardItem { label: hk.menu_item("📺 HDMI 1", &["input", "hdmi1"]), activate: Box::new(|_| cmd(&["input", "hdmi1"])), ..Default::default() }.into(),
                         StandardItem { label: hk.menu_item("📺 HDMI 2", &["input", "hdmi2"]), activate: Box::new(|_| cmd(&["input", "hdmi2"])), ..Default::default() }.into(),
-                        StandardItem { label: "⚡ USB Type-C".into(), activate: Box::new(|_| cmd(&["input", "typec"])), ..Default::default() }.into(),
                         MenuItem::Separator,
                         StandardItem { label: "🔄 Auto Select Input".into(), activate: Box::new(|_| cmd(&["input", "auto"])), ..Default::default() }.into(),
                         StandardItem { label: "⏭️ Next Input".into(), activate: Box::new(|_| cmd(&["input", "next"])), ..Default::default() }.into(),
@@ -1263,12 +1461,12 @@ mod linux_tray {
                         StandardItem { label: "💡 Power LED Indicator: OFF".into(), activate: Box::new(|_| cmd(&["indicator", "off"])), ..Default::default() }.into(),
                         MenuItem::Separator,
                         StandardItem { label: "☀️ Start Solar Circadian Scheduler".into(), activate: Box::new(|_| cmd(&["solar"])), ..Default::default() }.into(),
-                        StandardItem { label: "🌙 Start Smart Idle Dimmer Daemon".into(), activate: Box::new(|_| cmd(&["idle-dimmer", "--idle-secs", "300", "--dim-to", "10"])), ..Default::default() }.into(),
+                        StandardItem { label: "🌙 Start Smart Idle Dimmer Daemon".into(), activate: Box::new(|_| start_idle_dimmer()), ..Default::default() }.into(),
                         MenuItem::Separator,
-                        StandardItem { label: "⚡ Live Energy Draw Report".into(), activate: Box::new(|_| cmd(&["energy"])), ..Default::default() }.into(),
-                        StandardItem { label: "📋 Run Diagnostic Scan & EDID".into(), activate: Box::new(|_| cmd(&["diag"])), ..Default::default() }.into(),
+                        StandardItem { label: "⚡ Live Energy Draw Report".into(), activate: Box::new(|_| cmd_report(&["energy"], "Energy Consumption Report")), ..Default::default() }.into(),
+                        StandardItem { label: "📋 Run Diagnostic Scan & EDID".into(), activate: Box::new(|_| cmd_report(&["diag"], "Hardware Diagnostic Report")), ..Default::default() }.into(),
                         MenuItem::Separator,
-                        StandardItem { label: "⚠️ Factory Reset Monitor".into(), activate: Box::new(|_| cmd(&["reset"])), ..Default::default() }.into(),
+                        StandardItem { label: "⚠️ Factory Reset Monitor".into(), activate: Box::new(|_| confirm_reset()), ..Default::default() }.into(),
                         StandardItem { label: hk.menu_item("🌙 Turn Display Off (Standby DDC/CI)", &["power", "off"]), activate: Box::new(|_| cmd(&["power", "off"])), ..Default::default() }.into(),
                     ],
                     ..Default::default()
@@ -1277,7 +1475,7 @@ mod linux_tray {
                 MenuItem::Separator,
                 StandardItem {
                     label: "❌ Exit Tray Daemon".into(),
-                    activate: Box::new(|_| { std::process::exit(0); }),
+                    activate: Box::new(|_| { EXIT_REQUESTED.store(true, Ordering::SeqCst); }),
                     ..Default::default()
                 }.into(),
             ]
@@ -1285,11 +1483,18 @@ mod linux_tray {
     }
 
     pub fn run_tray() -> Result<(), String> {
+        let Some(lock_path) = try_acquire_lock() else {
+            println!("Another Acer Display Center tray daemon is already running.");
+            return Ok(());
+        };
+
+        EXIT_REQUESTED.store(false, Ordering::SeqCst);
         println!("Starting Pure Rust Acer Monitor System Tray (StatusNotifierItem)...");
         crate::hotkeys::sync_gnome_shortcuts(&crate::hotkeys::HotkeyConfig::load());
-        let _handle = match AcerTray.spawn() {
+        let handle = match AcerTray.spawn() {
             Ok(h) => h,
             Err(e) => {
+                let _ = std::fs::remove_file(&lock_path);
                 let err_msg = format!("Failed to initialize StatusNotifierItem system tray: {e:?}");
                 eprintln!("[!] {err_msg}");
                 return Err(err_msg);
@@ -1300,11 +1505,17 @@ mod linux_tray {
         println!("● Left-Click -> Opens Frame Studio Quick Settings GUI");
         println!("● Right-Click -> Shows Menu");
 
-        crate::app_rules::spawn_watcher_thread(None);
+        crate::app_rules::spawn_watcher_thread(Some(&EXIT_REQUESTED));
 
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(1));
+        while !EXIT_REQUESTED.load(Ordering::SeqCst) && !handle.is_closed() {
+            std::thread::sleep(std::time::Duration::from_millis(500));
         }
+
+        EXIT_REQUESTED.store(true, Ordering::SeqCst);
+        handle.shutdown().wait();
+        crate::app_rules::ActiveAppRuleStatus::clear();
+        let _ = std::fs::remove_file(&lock_path);
+        Ok(())
     }
 }
 
