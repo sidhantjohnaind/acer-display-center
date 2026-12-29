@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-windows:
     runs-on: windows-latest
@@ -166,42 +170,61 @@ jobs:
   build-macos:
     runs-on: macos-latest
     continue-on-error: true
-    strategy:
-      fail-fast: false
-      matrix:
-        target:
-          - aarch64-apple-darwin
-          - x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
-      - name: Build Binary
-        run: cargo build --release --target ${{ matrix.target }}
-
-      - name: Prepare Artifact
+      - name: Build aarch64-apple-darwin
+        id: build_arm64
+        continue-on-error: true
         run: |
-          mkdir -p dist-macos
-          cp "target/${{ matrix.target }}/release/acer_monitor_cli" "dist-macos/amctl-${{ matrix.target }}"
-          cp "target/${{ matrix.target }}/release/acer_monitor_cli" "dist-macos/acer_monitor_cli-${{ matrix.target }}"
-          if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
-            cp "target/${{ matrix.target }}/release/acer_monitor_cli" "dist-macos/amctl-macos-arm64"
-            cp "target/${{ matrix.target }}/release/acer_display_center" "dist-macos/acer_display_center-macos-arm64" || true
-          else
-            cp "target/${{ matrix.target }}/release/acer_monitor_cli" "dist-macos/amctl-macos-x86_64"
-            cp "target/${{ matrix.target }}/release/acer_display_center" "dist-macos/acer_display_center-macos-x86_64" || true
+          cargo build --release --target aarch64-apple-darwin
+          mkdir -p dist-macos-arm64
+          cp target/aarch64-apple-darwin/release/acer_monitor_cli dist-macos-arm64/amctl-aarch64-apple-darwin
+          cp target/aarch64-apple-darwin/release/acer_monitor_cli dist-macos-arm64/acer_monitor_cli-aarch64-apple-darwin
+          cp target/aarch64-apple-darwin/release/acer_monitor_cli dist-macos-arm64/amctl-macos-arm64
+          if [ -f target/aarch64-apple-darwin/release/acer_display_center ]; then
+            cp target/aarch64-apple-darwin/release/acer_display_center dist-macos-arm64/acer_display_center-macos-arm64
           fi
-          chmod +x dist-macos/*
+          chmod +x dist-macos-arm64/*
 
-      - name: Upload Artifact
+      - name: Upload aarch64-apple-darwin Artifact
+        if: steps.build_arm64.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: macos-${{ matrix.target }}
-          path: dist-macos/
+          name: macos-aarch64-apple-darwin
+          path: dist-macos-arm64/
+
+      - name: Build x86_64-apple-darwin
+        id: build_x86_64
+        continue-on-error: true
+        run: |
+          cargo build --release --target x86_64-apple-darwin
+          mkdir -p dist-macos-x86_64
+          cp target/x86_64-apple-darwin/release/acer_monitor_cli dist-macos-x86_64/amctl-x86_64-apple-darwin
+          cp target/x86_64-apple-darwin/release/acer_monitor_cli dist-macos-x86_64/acer_monitor_cli-x86_64-apple-darwin
+          cp target/x86_64-apple-darwin/release/acer_monitor_cli dist-macos-x86_64/amctl-macos-x86_64
+          if [ -f target/x86_64-apple-darwin/release/acer_display_center ]; then
+            cp target/x86_64-apple-darwin/release/acer_display_center dist-macos-x86_64/acer_display_center-macos-x86_64
+          fi
+          chmod +x dist-macos-x86_64/*
+
+      - name: Upload x86_64-apple-darwin Artifact
+        if: steps.build_x86_64.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-x86_64-apple-darwin
+          path: dist-macos-x86_64/
+
+      - name: Verify both macOS targets built
+        if: steps.build_arm64.outcome != 'success' || steps.build_x86_64.outcome != 'success'
+        run: |
+          echo "One or more macOS builds failed (arm64=${{ steps.build_arm64.outcome }}, x86_64=${{ steps.build_x86_64.outcome }})."
+          exit 1
 
   create-release:
     needs: [build-windows, build-linux-x86_64, build-linux-cross, build-macos]
