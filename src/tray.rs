@@ -841,8 +841,10 @@ mod win32_tray {
 
         let tip = "Acer Monitor Control (amctl)\nSingle/Double-Click: Open Quick Settings\nRight-Click: Menu";
         let tip_wide = to_wide(tip);
-        let len = tip_wide.len().min(nid.szTip.len() - 1);
-        nid.szTip[..len].copy_from_slice(&tip_wide[..len]);
+        let mut sz_tip = nid.szTip;
+        let len = tip_wide.len().min(sz_tip.len() - 1);
+        sz_tip[..len].copy_from_slice(&tip_wide[..len]);
+        nid.szTip = sz_tip;
 
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
         // Shell copies the icon internally; release our handle to avoid leaking HICON on Explorer restart
@@ -984,8 +986,10 @@ mod win32_tray {
 
             let tip = "Acer Monitor Control (amctl)\nSingle/Double-Click: Open Quick Settings\nRight-Click: Menu";
             let tip_wide = to_wide(tip);
-            let len = tip_wide.len().min(nid.szTip.len() - 1);
-            nid.szTip[..len].copy_from_slice(&tip_wide[..len]);
+            let mut sz_tip = nid.szTip;
+            let len = tip_wide.len().min(sz_tip.len() - 1);
+            sz_tip[..len].copy_from_slice(&tip_wide[..len]);
+            nid.szTip = sz_tip;
 
             let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 

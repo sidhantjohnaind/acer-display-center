@@ -205,8 +205,8 @@ jobs:
           CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
         run: |
           if [ "${{ matrix.musl }}" = "true" ]; then
-            # Dynamic musl preserves dlopen() for X11/Wayland/OpenGL on Alpine/Void/etc.
-            export RUSTFLAGS="-C target-feature=-crt-static"
+            # Produces a self-contained static-pie binary (zero libc dependency) for musl/minimal Linux CLI & daemon use.
+            echo "Building static-pie musl target: ${{ matrix.target }}"
           fi
           if [ "${{ matrix.zig_target }}" = "" ]; then
             cargo build --verbose --release --target ${{ matrix.target }} 2>&1 | tee cross-output.txt
