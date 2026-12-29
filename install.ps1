@@ -1,4 +1,4 @@
-# Windows 1-Click Installation Script for Acer Display Center & CLI (amctl)
+﻿# Windows 1-Click Installation Script for Acer Display Center & CLI (amctl)
 $ErrorActionPreference = "Stop"
 
 Write-Host "================================================================" -ForegroundColor Cyan
@@ -84,33 +84,53 @@ if ($CliCand) {
 if (-not $Installed) {
     Write-Host "[*] Downloading latest standalone release binaries from GitHub..." -ForegroundColor Yellow
     $BaseUrl = "https://github.com/sidhantjohnaind/acer-display-center/releases/latest/download"
+    $WinArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+    $Triples = switch ($WinArch) {
+        "ARM64" { @("aarch64-pc-windows-msvc", "x86_64-pc-windows-msvc") }
+        "x86"   { @("i686-pc-windows-msvc") }
+        default { @("x86_64-pc-windows-msvc") }
+    }
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        Invoke-WebRequest -Uri "$BaseUrl/amctl-x86_64-pc-windows-msvc.exe" -OutFile $ExeTarget -UseBasicParsing
-        Copy-Item -Path $ExeTarget -Destination $LegacyExeTarget -Force
-        
-        try {
-            Invoke-WebRequest -Uri "$BaseUrl/acer_display_center-x86_64-pc-windows-msvc.exe" -OutFile $GuiExeTarget -UseBasicParsing
-        } catch {
-            Copy-Item -Path $ExeTarget -Destination $GuiExeTarget -Force
+        $Downloaded = $false
+        foreach ($Triple in $Triples) {
+            try {
+                Write-Host "[*] Trying target $Triple..." -ForegroundColor Yellow
+                Invoke-WebRequest -Uri "$BaseUrl/amctl-$Triple.exe" -OutFile $ExeTarget -UseBasicParsing
+                Copy-Item -Path $ExeTarget -Destination $LegacyExeTarget -Force
+                try {
+                    Invoke-WebRequest -Uri "$BaseUrl/acer_display_center-$Triple.exe" -OutFile $GuiExeTarget -UseBasicParsing
+                } catch {
+                    Copy-Item -Path $ExeTarget -Destination $GuiExeTarget -Force
+                }
+                Write-Host "[+] Downloaded binaries for $Triple successfully." -ForegroundColor Green
+                $Downloaded = $true
+                break
+            } catch {
+                Write-Host "[!] Target $Triple unavailable, trying fallback..." -ForegroundColor DarkYellow
+            }
         }
-
-        Write-Host "[+] Downloaded binaries successfully." -ForegroundColor Green
+        if (-not $Downloaded) { throw "No matching pre-built Windows binary could be downloaded for $WinArch." }
         $Installed = $true
     } catch {
-        Write-Host "[!] Could not download pre-built binary. Building locally with Cargo..." -ForegroundColor Yellow
-        cargo build --release
-        $builtCli = @("target\release\amctl.exe", "target\release\acer_monitor_cli.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
-        $builtGui = "target\release\acer_display_center.exe"
-        if ($builtCli) {
-            Copy-Item -Path $builtCli -Destination $ExeTarget -Force
-            Copy-Item -Path $builtCli -Destination $LegacyExeTarget -Force
-            if (Test-Path $builtGui) {
-                Copy-Item -Path $builtGui -Destination $GuiExeTarget -Force
-            } else {
-                Copy-Item -Path $builtCli -Destination $GuiExeTarget -Force
+        if (Test-Path "Cargo.toml") {
+            Write-Host "[!] Could not download pre-built binary. Building locally with Cargo..." -ForegroundColor Yellow
+            cargo build --release
+            $builtCli = @("target\release\amctl.exe", "target\release\acer_monitor_cli.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+            $builtGui = "target\release\acer_display_center.exe"
+            if ($builtCli) {
+                Copy-Item -Path $builtCli -Destination $ExeTarget -Force
+                Copy-Item -Path $builtCli -Destination $LegacyExeTarget -Force
+                if (Test-Path $builtGui) {
+                    Copy-Item -Path $builtGui -Destination $GuiExeTarget -Force
+                } else {
+                    Copy-Item -Path $builtCli -Destination $GuiExeTarget -Force
+                }
+                $Installed = $true
             }
-            $Installed = $true
+        } else {
+            Write-Host "[!] Error: $_" -ForegroundColor Red
+            exit 1
         }
     }
 }

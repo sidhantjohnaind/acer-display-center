@@ -26,21 +26,52 @@ echo "================================================================"
 echo "   🚀 Installing Acer Display Center & Monitor CLI Suite (amctl)"
 echo "================================================================"
 
+OS=$(uname -s)
 ARCH=$(uname -m)
-case "$ARCH" in
-    x86_64)
-        TRIPLE="x86_64-unknown-linux-gnu"
-        ;;
-    aarch64|arm64)
-        TRIPLE="aarch64-unknown-linux-gnu"
-        ;;
-    riscv64)
-        TRIPLE="riscv64gc-unknown-linux-gnu"
-        ;;
-    *)
-        TRIPLE=""
-        ;;
-esac
+TRIPLE=""
+ALT_TRIPLE=""
+IS_MUSL=0
+if [ "$OS" = "Linux" ]; then
+    if (ldd --version 2>&1 || true) | grep -qi musl || ls /lib/ld-musl-*.so.1 >/dev/null 2>&1; then
+        IS_MUSL=1
+    fi
+    case "$ARCH" in
+        x86_64|amd64)
+            if [ "$IS_MUSL" -eq 1 ]; then
+                TRIPLE="x86_64-unknown-linux-musl"
+                ALT_TRIPLE="x86_64-unknown-linux-gnu"
+            else
+                TRIPLE="x86_64-unknown-linux-gnu"
+            fi
+            ;;
+        aarch64|arm64)
+            if [ "$IS_MUSL" -eq 1 ]; then
+                TRIPLE="aarch64-unknown-linux-musl"
+                ALT_TRIPLE="aarch64-unknown-linux-gnu"
+            else
+                TRIPLE="aarch64-unknown-linux-gnu"
+            fi
+            ;;
+        armv7l|armv7|armhf)
+            TRIPLE="armv7-unknown-linux-gnueabihf"
+            ;;
+        i686|i586|i486|i386)
+            TRIPLE="i686-unknown-linux-gnu"
+            ;;
+        riscv64)
+            TRIPLE="riscv64gc-unknown-linux-gnu"
+            ;;
+    esac
+elif [ "$OS" = "Darwin" ]; then
+    case "$ARCH" in
+        arm64|aarch64)
+            TRIPLE="aarch64-apple-darwin"
+            ;;
+        x86_64)
+            TRIPLE="x86_64-apple-darwin"
+            ;;
+    esac
+fi
 
 # 1. Locate local release binary matching host architecture or download from GitHub release
 BIN_PATH=""
@@ -51,16 +82,18 @@ elif [ -n "$TRIPLE" ] && [ -f "target/$TRIPLE/release/acer_monitor_cli" ]; then
 fi
 
 if [ -z "$BIN_PATH" ]; then
-    TMP_BIN=$(mktemp "${TMPDIR:-/tmp}/amctl-linux.XXXXXX")
-    if [ -n "$TRIPLE" ]; then
-        DOWNLOAD_URL="https://github.com/sidhantjohnaind/acer-display-center/releases/latest/download/amctl-$TRIPLE"
-        echo "[*] Downloading latest standalone binary for architecture ($ARCH)..."
+    TMP_BIN=$(mktemp "${TMPDIR:-/tmp}/amctl.XXXXXX")
+    for CANDIDATE in "$TRIPLE" "$ALT_TRIPLE"; do
+        [ -z "$CANDIDATE" ] && continue
+        DOWNLOAD_URL="https://github.com/sidhantjohnaind/acer-display-center/releases/latest/download/amctl-$CANDIDATE"
+        echo "[*] Downloading latest standalone binary ($CANDIDATE)..."
         if curl -sSL --show-error --fail --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --retry-delay 2 "$DOWNLOAD_URL" -o "$TMP_BIN"; then
             chmod +x "$TMP_BIN"
             BIN_PATH="$TMP_BIN"
             echo "[+] Downloaded binary successfully."
+            break
         fi
-    fi
+    done
 
     if [ -z "$BIN_PATH" ]; then
         if [ -f "Cargo.toml" ]; then
@@ -68,7 +101,7 @@ if [ -z "$BIN_PATH" ]; then
             cargo build --release
             BIN_PATH="target/release/acer_monitor_cli"
         else
-            echo "[!] Error: No pre-built binary available/downloaded for architecture '$ARCH'." >&2
+            echo "[!] Error: No pre-built binary available/downloaded for '$OS/$ARCH'." >&2
             echo "[!] No local Cargo.toml found in $(pwd) to build from source." >&2
             exit 1
         fi
@@ -76,7 +109,7 @@ if [ -z "$BIN_PATH" ]; then
 fi
 
 # 2. Install binary atomically to /usr/local/bin or ~/.local/bin
-# Staging in TARGET_DIR + mv -fT replaces symlinks without following them
+# Staging in TARGET_DIR + mv replaces symlinks without following them
 # and avoids "Text file busy" when the existing binary is running.
 TARGET_DIR="/usr/local/bin"
 if [ -d "$TARGET_DIR" ] && [ -w "$TARGET_DIR" ]; then
@@ -92,12 +125,33 @@ fi
 
 STAGED_BIN=$($USE_SUDO mktemp "$TARGET_DIR/.acer_monitor_cli.XXXXXX")
 $USE_SUDO install -m 755 "$BIN_PATH" "$STAGED_BIN"
-$USE_SUDO mv -fT "$STAGED_BIN" "$TARGET_DIR/acer_monitor_cli"
+if [ "$OS" = "Linux" ]; then
+    $USE_SUDO mv -fT "$STAGED_BIN" "$TARGET_DIR/acer_monitor_cli"
+else
+    $USE_SUDO mv -f "$STAGED_BIN" "$TARGET_DIR/acer_monitor_cli"
+fi
 STAGED_BIN=""
 $USE_SUDO ln -sfn "$TARGET_DIR/acer_monitor_cli" "$TARGET_DIR/amctl"
 $USE_SUDO ln -sfn "$TARGET_DIR/acer_monitor_cli" "$TARGET_DIR/amc"
 INSTALLED_AMCTL="$TARGET_DIR/amctl"
 echo "[+] Installed binary to $INSTALLED_AMCTL"
+
+if [ "$OS" = "Darwin" ]; then
+    $USE_SUDO xattr -d com.apple.quarantine "$TARGET_DIR/acer_monitor_cli" 2>/dev/null || true
+    if [ "$ARCH" = "arm64" ] && ! command -v m1ddc >/dev/null 2>&1; then
+        echo "[!] Note: For hardware DDC/CI monitor control on Apple Silicon, install m1ddc (e.g. 'brew install m1ddc')."
+    elif [ "$ARCH" = "x86_64" ] && ! command -v ddcctl >/dev/null 2>&1; then
+        echo "[!] Note: For hardware DDC/CI monitor control on Intel macOS, install ddcctl (e.g. 'brew install ddcctl')."
+    fi
+    echo ""
+    echo "================================================================"
+    echo "   ✅ macOS Installation Successful!"
+    echo "   • Run 'amctl --help' for CLI commands"
+    echo "   • Run 'amctl gui' to open Acer Display Center"
+    echo "   • Run 'amctl info' to inspect connected monitor hardware"
+    echo "================================================================"
+    exit 0
+fi
 
 # 3. Ensure i2c-dev module is loaded and user is in i2c group
 TARGET_USER="${USER:-$(id -un)}"

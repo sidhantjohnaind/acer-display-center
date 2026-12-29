@@ -18,6 +18,8 @@ concurrency:
 jobs:
   build-windows:
     runs-on: windows-latest
+    env:
+      RUSTFLAGS: "-C target-feature=+crt-static"
     strategy:
       fail-fast: false
       matrix:
@@ -57,6 +59,46 @@ jobs:
           name: windows-${{ matrix.target }}
           path: dist-artifacts/*
 
+  build-windows-extra:
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: true
+    env:
+      RUSTFLAGS: "-C target-feature=+crt-static"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+          - target: i686-pc-windows-msvc
+            runner: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build Binary
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Prepare Artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-artifacts
+          Copy-Item "target/${{ matrix.target }}/release/acer_monitor_cli.exe" "dist-artifacts/amctl-${{ matrix.target }}.exe" -Force
+          Copy-Item "target/${{ matrix.target }}/release/acer_monitor_cli.exe" "dist-artifacts/acer_monitor_cli-${{ matrix.target }}.exe" -Force
+          if (Test-Path "target/${{ matrix.target }}/release/acer_display_center.exe") {
+            Copy-Item "target/${{ matrix.target }}/release/acer_display_center.exe" "dist-artifacts/acer_display_center-${{ matrix.target }}.exe" -Force
+          }
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.target }}
+          path: dist-artifacts/*
+
   build-linux-x86_64:
     runs-on: ubuntu-latest
     steps:
@@ -67,14 +109,17 @@ jobs:
         with:
           targets: x86_64-unknown-linux-gnu
 
-      - name: Install Linux GUI Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config libx11-dev libxext-dev libxft-dev libxinerama-dev libxcursor-dev libxrender-dev libxfixes-dev libgl1-mesa-dev libglu1-mesa-dev libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libwayland-dev libclang-dev
+      - name: Install zig
+        uses: korandoru/setup-zig@v1
+        with:
+          zig-version: 0.13.0
 
-      - name: Build Binary
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@cargo-zigbuild
+
+      - name: Build Binary (glibc 2.17 baseline)
         run: |
-          cargo build --verbose --release --target x86_64-unknown-linux-gnu 2>&1 | tee output.txt || {
+          cargo zigbuild --verbose --release --target x86_64-unknown-linux-gnu.2.17 2>&1 | tee output.txt || {
             echo "### Build x86_64 Failed" >> $GITHUB_STEP_SUMMARY
             echo '```' >> $GITHUB_STEP_SUMMARY
             tail -n 80 output.txt >> $GITHUB_STEP_SUMMARY
@@ -90,6 +135,10 @@ jobs:
           cp target/x86_64-unknown-linux-gnu/release/acer_monitor_cli dist-linux-x64/amctl-x86_64-unknown-linux-gnu
           chmod +x dist-linux-x64/*
           ls -la dist-linux-x64/
+          echo "=== Dynamic libraries ==="
+          readelf -d dist-linux-x64/amctl-linux-x86_64 | grep NEEDED || true
+          echo "=== Max GLIBC symbols ==="
+          objdump -T dist-linux-x64/amctl-linux-x86_64 | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -n 5 || true
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
@@ -103,9 +152,31 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - aarch64-unknown-linux-gnu
-          - riscv64gc-unknown-linux-gnu
+        include:
+          - target: aarch64-unknown-linux-gnu
+            zig_target: aarch64-unknown-linux-gnu.2.17
+            alias: linux-arm64
+            musl: false
+          - target: armv7-unknown-linux-gnueabihf
+            zig_target: armv7-unknown-linux-gnueabihf.2.17
+            alias: linux-armv7
+            musl: false
+          - target: i686-unknown-linux-gnu
+            zig_target: i686-unknown-linux-gnu.2.17
+            alias: linux-i686
+            musl: false
+          - target: riscv64gc-unknown-linux-gnu
+            zig_target: ""
+            alias: linux-riscv64
+            musl: false
+          - target: x86_64-unknown-linux-musl
+            zig_target: x86_64-unknown-linux-musl
+            alias: linux-x86_64-musl
+            musl: true
+          - target: aarch64-unknown-linux-musl
+            zig_target: aarch64-unknown-linux-musl
+            alias: linux-arm64-musl
+            musl: true
     steps:
       - uses: actions/checkout@v4
 
@@ -115,13 +186,13 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Install zig
-        if: matrix.target != 'riscv64gc-unknown-linux-gnu'
+        if: matrix.zig_target != ''
         uses: korandoru/setup-zig@v1
         with:
           zig-version: 0.13.0
 
       - name: Install cargo-zigbuild
-        if: matrix.target != 'riscv64gc-unknown-linux-gnu'
+        if: matrix.zig_target != ''
         uses: taiki-e/install-action@cargo-zigbuild
 
       - name: Install RISC-V GCC Cross Linker
@@ -133,10 +204,14 @@ jobs:
           PKG_CONFIG_ALLOW_CROSS: "1"
           CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
         run: |
-          if [ "${{ matrix.target }}" = "riscv64gc-unknown-linux-gnu" ]; then
+          if [ "${{ matrix.musl }}" = "true" ]; then
+            # Dynamic musl preserves dlopen() for X11/Wayland/OpenGL on Alpine/Void/etc.
+            export RUSTFLAGS="-C target-feature=-crt-static"
+          fi
+          if [ "${{ matrix.zig_target }}" = "" ]; then
             cargo build --verbose --release --target ${{ matrix.target }} 2>&1 | tee cross-output.txt
           else
-            cargo zigbuild --verbose --release --target ${{ matrix.target }} 2>&1 | tee cross-output.txt
+            cargo zigbuild --verbose --release --target ${{ matrix.zig_target }} 2>&1 | tee cross-output.txt
           fi || {
             echo "### Build ${{ matrix.target }} Failed" >> $GITHUB_STEP_SUMMARY
             echo '```' >> $GITHUB_STEP_SUMMARY
@@ -150,16 +225,11 @@ jobs:
           mkdir -p dist-cross
           cp "target/${{ matrix.target }}/release/acer_monitor_cli" "dist-cross/amctl-${{ matrix.target }}"
           cp "target/${{ matrix.target }}/release/acer_monitor_cli" "dist-cross/acer_monitor_cli-${{ matrix.target }}"
-          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
-            cp "target/${{ matrix.target }}/release/acer_monitor_cli" "dist-cross/amctl-linux-arm64"
-            cp "target/${{ matrix.target }}/release/acer_monitor_cli" "dist-cross/acer_monitor_cli-linux-arm64"
-          fi
-          if [ "${{ matrix.target }}" = "riscv64gc-unknown-linux-gnu" ]; then
-            cp "target/${{ matrix.target }}/release/acer_monitor_cli" "dist-cross/amctl-linux-riscv64"
-            cp "target/${{ matrix.target }}/release/acer_monitor_cli" "dist-cross/acer_monitor_cli-linux-riscv64"
-          fi
+          cp "target/${{ matrix.target }}/release/acer_monitor_cli" "dist-cross/amctl-${{ matrix.alias }}"
+          cp "target/${{ matrix.target }}/release/acer_monitor_cli" "dist-cross/acer_monitor_cli-${{ matrix.alias }}"
           chmod +x dist-cross/*
           ls -la dist-cross/
+          readelf -d "dist-cross/amctl-${{ matrix.target }}" | grep NEEDED || true
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
@@ -178,9 +248,11 @@ jobs:
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
 
-      - name: Build aarch64-apple-darwin
+      - name: Build aarch64-apple-darwin (macOS 11.0+)
         id: build_arm64
         continue-on-error: true
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
           cargo build --release --target aarch64-apple-darwin
           mkdir -p dist-macos-arm64
@@ -190,7 +262,10 @@ jobs:
           if [ -f target/aarch64-apple-darwin/release/acer_display_center ]; then
             cp target/aarch64-apple-darwin/release/acer_display_center dist-macos-arm64/acer_display_center-macos-arm64
           fi
-          chmod +x dist-macos-arm64/*
+          for f in dist-macos-arm64/*; do
+            chmod +x "$f"
+            codesign --force --sign - "$f"
+          done
 
       - name: Upload aarch64-apple-darwin Artifact
         if: steps.build_arm64.outcome == 'success'
@@ -199,9 +274,11 @@ jobs:
           name: macos-aarch64-apple-darwin
           path: dist-macos-arm64/
 
-      - name: Build x86_64-apple-darwin
+      - name: Build x86_64-apple-darwin (macOS 10.15+)
         id: build_x86_64
         continue-on-error: true
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "10.15"
         run: |
           cargo build --release --target x86_64-apple-darwin
           mkdir -p dist-macos-x86_64
@@ -211,7 +288,10 @@ jobs:
           if [ -f target/x86_64-apple-darwin/release/acer_display_center ]; then
             cp target/x86_64-apple-darwin/release/acer_display_center dist-macos-x86_64/acer_display_center-macos-x86_64
           fi
-          chmod +x dist-macos-x86_64/*
+          for f in dist-macos-x86_64/*; do
+            chmod +x "$f"
+            codesign --force --sign - "$f"
+          done
 
       - name: Upload x86_64-apple-darwin Artifact
         if: steps.build_x86_64.outcome == 'success'
@@ -227,7 +307,7 @@ jobs:
           exit 1
 
   create-release:
-    needs: [build-windows, build-linux-x86_64, build-linux-cross, build-macos]
+    needs: [build-windows, build-windows-extra, build-linux-x86_64, build-linux-cross, build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
