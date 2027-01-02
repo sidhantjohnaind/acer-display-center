@@ -677,6 +677,13 @@ pub fn apply_rule_overrides(brightness: Option<u32>, bluelight: Option<u32>, tar
         return;
     }
     std::thread::sleep(std::time::Duration::from_millis(250));
+    if let Some(bl) = bluelight {
+        let mut args = vec!["bluelight".to_string(), bl.min(4).to_string()];
+        if let Some(idx) = target_idx {
+            args.push(idx.to_string());
+        }
+        let _ = crate::cli::dispatch_command(args);
+    }
     if !is_hdr {
         if let Some(b) = brightness {
             let mut args = vec!["brightness".to_string(), b.min(100).to_string()];
@@ -685,13 +692,6 @@ pub fn apply_rule_overrides(brightness: Option<u32>, bluelight: Option<u32>, tar
             }
             let _ = crate::cli::dispatch_command(args);
         }
-    }
-    if let Some(bl) = bluelight {
-        let mut args = vec!["bluelight".to_string(), bl.min(4).to_string()];
-        if let Some(idx) = target_idx {
-            args.push(idx.to_string());
-        }
-        let _ = crate::cli::dispatch_command(args);
     }
 }
 

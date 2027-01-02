@@ -442,7 +442,7 @@ amctl completions fish > ~/.config/fish/completions/amctl.fish
 
 ## ⚡ Advanced: Raw Banked VCP Control
 
-Acer hardware utilizes custom banked register mapping over VCP codes `0xE0`, `0xE7`, and `0xE9`. Advanced users can directly read or write banked registers:
+Acer (and Acer-owned **AOPEN**) hardware utilizes custom banked register mapping over VCP codes `0xE0`, `0xE7`, and `0xE9`. Advanced users can directly read or write banked registers:
 
 ```bash
 # Write selector register and set bank value
@@ -451,6 +451,11 @@ amctl rawbank e0 0x04 2        # Write OverDrive selector (0x04) = 2 (Extreme)
 # Read banked register selector value
 amctl getbank e7 0x00          # Read Blue Light selector (0x00)
 ```
+
+> **Privacy warning:** On some Acer/AOPEN firmware, `0xE0` selector `3` (read via `0xE1`) returns characters resembling part of the monitor's serial number. Redact `0xE0=3` and EDID serial fields before posting register dumps or diagnostics publicly.
+
+### Confirmed Model Notes
+- **AOPEN 27HC5U S3 (`AOP0D8F`, Novatek scaler)** — banked `0xE0`/`0xE1` (`keylock`, `od`, `refreshnum`) and `0xE7`/`0xE8` (`bluelight`, `gamma`, `colortemp`) confirmed via `ddcutil` over HDMI on Linux (issue [#1](https://github.com/sidhantjohnaind/acer-display-center/issues/1)). Known firmware differences: `0xE0=6` AimPoint reports max `1` and ignores writes (`amctl aim` now reads back to catch this and `aim next` respects reported `max`), `0xE9=0` color space selector is not accepted, and setting Blue Light (`0xE7=0`) to `0` may reset brightness (`0x10`) to `80%` (`amctl bluelight` now reports firmware brightness changes and the GUI re-syncs automatically).
 
 ---
 

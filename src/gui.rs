@@ -626,6 +626,9 @@ fn probe_hardware_state(target_idx: Option<usize>) -> MonitorStateUpdate {
             if let Ok((od, _)) = crate::acer::get_overdrive(mon) {
                 update.overdrive = Some(od);
             }
+            if let Ok((aim, _)) = crate::acer::get_aim_type(mon) {
+                update.aimpoint = Some(aim);
+            }
             if let Ok((bl, _)) = crate::acer::get_blue_light(mon) {
                 update.blue_light = Some(bl);
             }
@@ -1579,7 +1582,11 @@ impl AcerQuickSettingsApp {
                     }
                     Err(e) => {
                         let _ = tx_status_worker.send(format!("Error: {e}"));
-                        if let Some(id) = maybe_id {
+                        if matches!(first_arg.as_str(), "aim" | "aimpoint") {
+                            let mut update = probe_hardware_state(target_mon);
+                            update.sync_id = maybe_id;
+                            let _ = tx_state_worker.send(update);
+                        } else if let Some(id) = maybe_id {
                             let mut update = MonitorStateUpdate::default();
                             update.sync_id = Some(id);
                             let _ = tx_state_worker.send(update);
@@ -2118,6 +2125,9 @@ impl eframe::App for AcerQuickSettingsApp {
             }
             if let Some(od) = st.overdrive {
                 if misc_ok { self.overdrive = od; }
+            }
+            if let Some(ap) = st.aimpoint {
+                if misc_ok { self.aimpoint = ap; }
             }
             if let Some(bl) = st.blue_light {
                 if misc_ok { self.blue_light = bl; }

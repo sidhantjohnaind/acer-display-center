@@ -784,17 +784,17 @@ pub fn dispatch_command(mut args: Vec<String>) -> Result<String, String> {
         "aim" | "aimpoint" => {
             if args.is_empty() {
                 let spec = parse_optional_specifier(&args);
-                let (val, _) = with_monitor(spec, |mon| acer::get_aim_type(mon))?;
+                let (val, max) = with_monitor(spec, |mon| acer::get_aim_type(mon))?;
                 let name = match val { 0 => "Off", 1 => "Dot", 2 => "Cross", 3 => "Triangle", _ => "Unknown" };
-                return Ok(format!("AimPoint: {name} ({val})"));
+                return Ok(format!("AimPoint: {name} ({val}, max {max})"));
             }
             let val_str = &args[0];
             let spec = parse_optional_specifier(&args[1..]);
             if val_str.eq_ignore_ascii_case("next") || val_str.eq_ignore_ascii_case("cycle") {
                 with_monitor(spec, |mon| {
-                    let (cur, _) = acer::get_aim_type(mon).unwrap_or((0, 3));
-                    let next = (cur + 1) % 4;
-                    acer::aim_type(mon, next)
+                    let (cur, max) = acer::get_aim_type(mon)?;
+                    let next = next_aim_value(cur, max)?;
+                    set_and_verify_aim(mon, next)
                 })?;
             } else {
                 let value = match val_str.to_ascii_lowercase().as_str() {
@@ -804,7 +804,7 @@ pub fn dispatch_command(mut args: Vec<String>) -> Result<String, String> {
                     "cross2" | "triangle" | "3" => 3,
                     other => parse_u32(other)?,
                 };
-                with_monitor(spec, |mon| acer::aim_type(mon, value))?;
+                with_monitor(spec, |mon| set_and_verify_aim(mon, value))?;
             }
             Ok("OK".to_string())
         }
@@ -836,8 +836,23 @@ pub fn dispatch_command(mut args: Vec<String>) -> Result<String, String> {
             }
             let value = parse_bluelight(&args[0])?;
             let spec = parse_optional_specifier(&args[1..]);
-            with_monitor(spec, |mon| acer::blue_light(mon, value))?;
-            Ok("OK".to_string())
+            let mut msg = "OK".to_string();
+            with_monitor(spec, |mon| {
+                let prev_b = mon.get_vcp(0x10).ok().map(|(v, _)| v);
+                acer::blue_light(mon, value)?;
+                if let Some(before) = prev_b {
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    if let Ok((after, _)) = mon.get_vcp(0x10) {
+                        if after != before {
+                            msg = format!(
+                                "OK (note: brightness changed from {before}% to {after}% by monitor firmware)"
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+            Ok(msg)
         }
 
         "gamma" => {
@@ -1296,6 +1311,9 @@ pub fn dispatch_command(mut args: Vec<String>) -> Result<String, String> {
             with_monitor(spec, |mon| {
                 let (cur, max) = acer::get_raw_bank(mon, bank, selector)?;
                 out = format!("Bank 0x{bank:02X} [selector={selector}]: current={cur} max={max}");
+                if bank == 0xE0 && selector == 3 {
+                    out.push_str("\nNote: 0xE0 selector 3 may contain part of the monitor's serial number on some Acer/AOPEN firmware — redact before sharing publicly.");
+                }
                 Ok(())
             })?;
             Ok(out)
@@ -1635,6 +1653,26 @@ fn parse_on_off(s: &str) -> Result<bool, String> {
         "off" | "0" | "false" | "no" => Ok(false),
         _ => Err(format!("Expected on/off, got '{s}'")),
     }
+}
+
+fn next_aim_value(cur: u32, max: u32) -> Result<u32, String> {
+    if max == 0 {
+        return Err("AimPoint is not supported on this monitor (reported max 0)".to_string());
+    }
+    let cycle = max.min(3) + 1;
+    Ok((cur + 1) % cycle)
+}
+
+fn set_and_verify_aim(mon: &mut crate::monitor::Monitor, value: u32) -> Result<(), String> {
+    acer::aim_type(mon, value)?;
+    if let Ok((actual, reported_max)) = acer::get_aim_type(mon) {
+        if actual != value {
+            return Err(format!(
+                "AimPoint write ignored by monitor (requested {value}, read back {actual}; reported max {reported_max})"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn parse_bluelight(s: &str) -> Result<u32, String> {
@@ -2396,4 +2434,19 @@ Usage:
 Note:
   specifier can be an index (0), a model name substring (VG271U), or 'all' to target all monitors.
 "#.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_aim_value;
+
+    #[test]
+    fn next_aim_value_respects_reported_max() {
+        assert!(next_aim_value(0, 0).is_err());
+        assert_eq!(next_aim_value(0, 1).unwrap(), 1);
+        assert_eq!(next_aim_value(1, 1).unwrap(), 0);
+        assert_eq!(next_aim_value(0, 3).unwrap(), 1);
+        assert_eq!(next_aim_value(3, 3).unwrap(), 0);
+        assert_eq!(next_aim_value(3, 9).unwrap(), 0);
+    }
 }
