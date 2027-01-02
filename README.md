@@ -5,7 +5,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%2F10%20%7C%20Linux%20%7C%20macOS-blue.svg)]()
 [![Arch](https://img.shields.io/badge/Arch-x86__64%20%7C%20ARM64%20%7C%20ARMv7%20%7C%20x86%20%7C%20RISC--V%2064%20%7C%20musl-purple.svg)]()
 
-> A high-performance, pure Rust GUI & CLI suite for controlling Acer (and generic VESA MCCS) monitors via DDC/CI on Windows 10/11 (`x86_64`, `ARM64`, `i686` with static CRT), macOS (Apple Silicon `11.0+` & Intel `10.15+` via `m1ddc` / `ddcctl`), and Linux (`x86_64`, `ARM64`, `ARMv7`, `i686` with `GLIBC 2.17+`, `RISC-V 64`, and static-pie `musl`). Includes the **Acer Display Center GUI Flyout**, **Prompted In-App Auto-Updater**, **Native System Tray Daemon**, **App Launch Auto-Mode Rules**, **Global Hotkeys Customizer**, **Sub-Millisecond IPC Engine**, and **Automated Hardware Watchers**.
+> A high-performance, pure Rust GUI & CLI suite for controlling Acer, **AOPEN** (Acer's sub-brand — see [AOPEN Monitor Support](#-aopen-monitor-support--remarks)), and generic VESA MCCS monitors via DDC/CI on Windows 10/11 (`x86_64`, `ARM64`, `i686` with static CRT), macOS (Apple Silicon `11.0+` & Intel `10.15+` via `m1ddc` / `ddcctl`), and Linux (`x86_64`, `ARM64`, `ARMv7`, `i686` with `GLIBC 2.17+`, `RISC-V 64`, and static-pie `musl`). Includes the **Acer Display Center GUI Flyout**, **Prompted In-App Auto-Updater**, **Native System Tray Daemon**, **App Launch Auto-Mode Rules**, **Global Hotkeys Customizer**, **Sub-Millisecond IPC Engine**, and **Automated Hardware Watchers**.
 
 <p align="center">
   <img src="assets/acer_display_center.png" alt="Acer Display Center Quick Settings UI" width="420" />
@@ -48,6 +48,7 @@ curl -sSL https://raw.githubusercontent.com/sidhantjohnaind/acer-display-center/
   - [Query, Information & Diagnostics](#query-information--diagnostics)
   - [Multi-Monitor Management](#multi-monitor-management)
   - [Automation & Background Daemons](#automation--background-daemons)
+- [🖥️ AOPEN Monitor Support & Remarks](#-aopen-monitor-support--remarks)
 - [⌨️ Keyboard Shortcuts & Global Hotkey Binding](#️-keyboard-shortcuts--global-hotkey-binding)
 - [📄 License](#-license)
 
@@ -454,8 +455,31 @@ amctl getbank e7 0x00          # Read Blue Light selector (0x00)
 
 > **Privacy warning:** On some Acer/AOPEN firmware, `0xE0` selector `3` (read via `0xE1`) returns characters resembling part of the monitor's serial number. Redact `0xE0=3` and EDID serial fields before posting register dumps or diagnostics publicly.
 
-### Confirmed Model Notes
-- **AOPEN 27HC5U S3 (`AOP0D8F`, Novatek scaler)** — banked `0xE0`/`0xE1` (`keylock`, `od`, `refreshnum`) and `0xE7`/`0xE8` (`bluelight`, `gamma`, `colortemp`) confirmed via `ddcutil` over HDMI on Linux (issue [#1](https://github.com/sidhantjohnaind/acer-display-center/issues/1)). Known firmware differences: `0xE0=6` AimPoint reports max `1` and ignores writes (`amctl aim` now reads back to catch this and `aim next` respects reported `max`), `0xE9=0` color space selector is not accepted, and setting Blue Light (`0xE7=0`) to `0` may reset brightness (`0x10`) to `80%` (`amctl bluelight` now reports firmware brightness changes and the GUI re-syncs automatically).
+---
+
+## 🖥️ AOPEN Monitor Support & Remarks
+
+**AOPEN** is a subsidiary/sub-brand owned by Acer, and many AOPEN monitors share the same underlying Acer/Novatek scaler firmware and banked DDC/CI registers (`0xE0`/`0xE1` and `0xE7`/`0xE8`).
+
+### Verified Model: AOPEN 27HC5U S3 (`AOP0D8F`, Novatek scaler)
+Reported via `ddcutil` over HDMI on Linux in issue [#1](https://github.com/sidhantjohnaind/acer-display-center/issues/1) (full notes: [iwtga/aopen-27hc5u](https://github.com/iwtga/aopen-27hc5u)). Note that these codes were confirmed directly with `ddcutil`; `amctl` itself has not yet been tested end-to-end on this model.
+
+| Select | Setting | Reported Max | Result |
+| :--- | :--- | :---: | :--- |
+| `0xE0=0` | Key lock (`keylock`) | `1` | `0–1` written and read back |
+| `0xE0=4` | OverDrive (`od`) | `2` | `0–2` written and read back |
+| `0xE0=5` | Refresh rate number (`refreshnum`) | `1` | `0–1` written and read back |
+| `0xE0=6` | AimPoint (`aim`) | `1` | Reads `0`; writing `1` is ignored |
+| `0xE7=0` | Blue light (`bluelight`) | `4` | `0–4` written and read back |
+| `0xE7=1` | Gamma (`gamma`) | `4` | `0–4` written and read back |
+| `0xE7=2` | Color temperature (`colortemp`) | `4` | `0–4` written and read back |
+| `0xE9=0` | Color space (`colorspace`) | — | Selector not accepted |
+
+### Important Remarks & Caveats
+- **AimPoint (`0xE0=6` / `0xE1`)**: Reported max is `1` and writing `1` is silently ignored on the 27HC5U S3. `amctl aim` and `amctl aim next` now respect the reported `max` (erroring when `max == 0`) and read back the register after writing so ignored writes report an error instead of `OK`. The GUI also probes AimPoint and re-syncs if a write is rejected.
+- **Blue Light changes Brightness (`0xE7=0` → `0x10`)**: Setting Blue Light to `0` moved brightness to `80` rather than restoring the previous value. `amctl bluelight` now detects and reports when firmware shifts brightness (without blindly reverting it), App Launch Auto-Mode Rules apply Blue Light **before** explicit brightness overrides, and the GUI re-syncs brightness automatically.
+- **Color Space (`0xE9=0`)**: Not accepted on the 27HC5U S3; other AOPEN/Acer models may differ.
+- **Privacy (`0xE0=3` / `0xE1`)**: Selector `0xE0=3` is advertised and returns characters resembling part of the serial number — redact `0xE0=3` (and EDID serial) before sharing dumps publicly. `amctl getbank e0 3` prints a reminder automatically.
 
 ---
 
